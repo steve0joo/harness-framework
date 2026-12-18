@@ -1339,6 +1339,23 @@ class TestRecordSetting:
         out = assert_blocked(runner, repo, capsys, "step1-output.json", "git rm --cached")
         assert "step0-output.json" not in out
 
+    @pytest.mark.parametrize("committed", [False, True])
+    def test_untracking_the_output_as_told_settles_it(self, runner, repo, record, committed):
+        """rm --cached만 하고 커밋하지 않아도 다음 커밋이 추적을 되살리지 않는다."""
+        record(decision())
+        names = [f"phases/0-mvp/step{n}-output.json" for n in (0, 1)]
+        for name in names:
+            (repo / name).write_text("{}")
+        git(repo, "add", "-f", *names)
+        git(repo, "commit", "-qm", "output")
+        git(repo, "rm", "-q", "--cached", *names)
+        if committed:
+            git(repo, "commit", "-qm", "untrack")
+        assert_runs(runner, repo)
+        assert git(repo, "ls-files", "phases") == "phases/0-mvp/index.json\nphases/0-mvp/step0.md\nphases/0-mvp/step1.md"
+        assert all((repo / name).exists() for name in names)
+        assert git(repo, "status", "--porcelain") == ""
+
     def test_rule_removed_by_the_agent_is_restored_before_commit(self, runner, repo, record):
         """프로젝트 생성 도구가 .gitignore를 새로 쓰는 일이 있다."""
         record(decision())
@@ -1511,6 +1528,63 @@ class TestRecordNextPlan:
         record(decision())
         assert_runs(runner, repo)
 
+    @pytest.fixture
+    def unmerged(self, runner, repo, record):
+        """feat-mvp에서 실행하고 main에 병합하지 않은 앞 계획. 새 계획 1-b를 main에서 시작한다."""
+        record(decision())
+        (repo / "phases" / "index.json").write_text(json.dumps({"phases": [{"dir": "0-mvp", "status": "pending"}]}))
+        fake_agent(runner, done(repo, 0, "파일로 저장했다"), done(repo, 1))
+        stops(runner, repo, 3)
+
+        def start(*entries, planned):
+            git(repo, "checkout", "-q", "main")
+            if not planned:
+                git(repo, "rm", "-rq", "phases")
+            new = repo / "phases" / "1-b"
+            new.mkdir(parents=True)
+            (new / "index.json").write_text(json.dumps({"phase": "b", "steps": [{"step": 0, "name": "x", "status": "pending"}]}))
+            (new / "step0.md").write_text(ac_step(0, "x", "grep -q ok c.txt"))
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "plan b")
+            record.path.write_text(record.path.read_text().replace("### 5-2.", "".join(entries) + "### 5-2."))
+            with patch.object(ex, "ROOT", repo):
+                return ex.StepExecutor("1-b")
+        return start
+
+    @pytest.mark.parametrize("planned", [True, False])
+    def test_unmerged_plan_is_asked_about(self, unmerged, repo, capsys, planned):
+        """index.json은 그 브랜치에만 있거나 실행하기 전 그대로지만, 커밋되지 않는 출력은 작업 폴더에 남는다."""
+        calls = fake_agent(again := unmerged(planned=planned))
+        stops(again, repo, 1)
+        out = capsys.readouterr().out
+        assert calls == []
+        assert "5-4절 0-mvp step 0-1" in out and "파일로 저장했다" in out
+        assert "### 5-3. 새 계획을 시작한 일: 1-b" in out
+
+    @pytest.mark.parametrize("planned", [True, False])
+    def test_settled_unmerged_plan_lets_the_next_one_run(self, unmerged, repo, planned):
+        def act(step):
+            (repo / "c.txt").write_text("ok")
+            (repo / "phases" / "1-b" / "step0-deviation-output.json").write_text('{"deviation": "없음"}')
+            p = repo / "phases" / "1-b" / "index.json"
+            data = json.loads(p.read_text())
+            data["steps"][0].update(status="completed", summary="c")
+            p.write_text(json.dumps(data))
+
+        again = unmerged(next_plan("1-b"), results(f"0-mvp step 0-1: 파일로 저장 {TestChangeNumbers.CONFIRMED}"), planned=planned)
+        calls = fake_agent(again, act)
+        run_phase(again, repo)
+        assert [c[0] for c in calls] == [0]
+        assert "파일로 저장했다" not in history(repo)
+
+    def test_plan_run_before_the_record_was_turned_on_is_asked_about(self, runner, repo, record, capsys):
+        """기록을 끄고 실행한 계획도 출력 파일은 남는다."""
+        other = repo / "phases" / "0-old"
+        other.mkdir()
+        (other / "step0-output.json").write_text("{}")
+        record(decision())
+        assert_blocked(runner, repo, capsys, "### 5-3. 새 계획을 시작한 일: 0-mvp")
+
     def test_rerun_of_same_plan_is_not_asked(self, runner, repo, record, earlier):
         """이미 시작한 계획이 실패로 멈췄다가 다시 실행되면, 답이 지워졌어도 묻지 않는다."""
         record(decision(), next_plan())
@@ -1626,9 +1700,32 @@ class TestRecordDecisions:
         record(decision(big=big, dropped="", criteria="", lost="", who=""))
         assert_blocked(runner, repo, capsys, "ADR-001")
 
-    def test_small_decision_needs_only_confirmation(self, runner, repo, record):
-        record(decision(big="아니요 (사용자 확인, 2026-01-02)", dropped="", criteria="빠름 (docs/ADR.md)", lost="", who=""))
+    SMALL = {"big": "아니요 (사용자 확인, 2026-01-02)", "dropped": "SQLite. 느렸다 (docs/ADR.md)", "criteria": "빠름", "lost": "없음", "who": ""}
+
+    @pytest.mark.parametrize("answer", ["검색", "없음", "해당 없음", "검색 (docs/ADR.md)", "\n  - A: 비쌌다\n  - B: 느렸다"])
+    def test_small_decision_needs_one_confirmation_and_no_quotes(self, runner, repo, record, answer):
+        record(decision(**{**self.SMALL, "dropped": answer, "lost": answer}))
         assert_runs(runner, repo)
+
+    @pytest.mark.parametrize("big", ["아니요", "아니요 (docs/ADR.md)", "아니요 (사용자 확인)"])
+    def test_small_decision_without_the_confirmation_blocks(self, runner, repo, record, capsys, big):
+        record(decision(**{**self.SMALL, "big": big}))
+        assert_blocked(runner, repo, capsys, "ADR-001 '큰 결정': (사용자 확인, YYYY-MM-DD) 표시가 없습니다")
+
+    @pytest.mark.parametrize("field, name", [("dropped", "버린 후보"), ("criteria", "판단 기준"), ("lost", "이 선택으로 잃은 것")])
+    @pytest.mark.parametrize("left", ["", "(docs/ADR.md)", "[확인 필요: 이유]"])
+    def test_small_decision_without_its_reasons_blocks(self, runner, repo, record, capsys, field, name, left):
+        record(decision(**{**self.SMALL, field: left}))
+        out = assert_blocked(runner, repo, capsys, f"ADR-001 '{name}'")
+        assert "사용자 말" not in out and "'결정한 사람'" not in out and out.count("ADR-001 ") == 1
+
+    def test_small_decision_without_the_fields_blocks(self, runner, repo, record, capsys):
+        record("### 5-1. 방법을 고른 일: ADR-001 저장소 (2026-01-02)\n\n- 큰 결정: 아니요 (사용자 확인, 2026-01-02)\n\n")
+        assert_blocked(runner, repo, capsys, "'버린 후보'", "'판단 기준'", "'이 선택으로 잃은 것'")
+
+    def test_small_decision_with_an_empty_candidate_blocks(self, runner, repo, record, capsys):
+        record(decision(**{**self.SMALL, "dropped": "\n  - A: 비쌌다\n  - B:"}))
+        assert_blocked(runner, repo, capsys, "ADR-001 'B'")
 
     def test_every_entry_of_the_number_is_checked(self, runner, repo, record, capsys):
         record(decision(), decision(lost=""))
@@ -1646,6 +1743,24 @@ class TestRecordDecisions:
         record("- 기록을 켜기 전 마지막 ADR: ADR-002\n\n", adrs=("ADR-001: 저장소", "ADR-002: 인증"))
         assert_runs(runner, repo)
 
+    @pytest.mark.parametrize("value", ["2", "002", "ADR-2", "ADR-002", " ADR-002 (저장소) ", "ADR-002: 인증", "2."])
+    def test_last_adr_before_the_record_in_any_number_form(self, runner, repo, record, capsys, value):
+        record(f"- 기록을 켜기 전 마지막 ADR: {value}\n\n", adrs=("ADR-001: 저장소", "ADR-002: 인증", "ADR-003: 배포"))
+        out = assert_blocked(runner, repo, capsys, "ADR-003 기록이 없습니다")
+        assert "ADR-001" not in out and "ADR-002" not in out and "알아볼 수 없습니다" not in out
+
+    @pytest.mark.parametrize("value", ["", "모름", "인증", "2026-01-02", "ADR", "둘", "2개", "[확인 필요]"])
+    def test_unreadable_last_adr_is_named_as_the_cause(self, runner, repo, record, capsys, value):
+        record(f"- 기록을 켜기 전 마지막 ADR: {value}\n\n", adrs=("ADR-001: 저장소",))
+        out = assert_blocked(runner, repo, capsys, f"5절 '기록을 켜기 전 마지막 ADR': '{value}'", "알아볼 수 없습니다")
+        assert "ADR-001 기록이 없습니다" not in out
+
+    @pytest.mark.parametrize("value", ["없음", "해당 없음", "없음 (새 프로젝트)"])
+    def test_no_adr_before_the_record_checks_all(self, runner, repo, record, capsys, value):
+        record(f"- 기록을 켜기 전 마지막 ADR: {value}\n\n")
+        out = assert_blocked(runner, repo, capsys, "ADR-001 기록이 없습니다")
+        assert "알아볼 수 없습니다" not in out
+
     def test_adr_after_record_start_is_checked(self, runner, repo, record, capsys):
         record("- 기록을 켜기 전 마지막 ADR: ADR-002\n\n", adrs=("ADR-001: 저장소", "ADR-002: 인증", "ADR-003: 배포"))
         out = assert_blocked(runner, repo, capsys, "ADR-003")
@@ -1656,6 +1771,19 @@ class TestRecordDecisions:
         record()
         (repo / "docs" / "ADR.md").write_text("\n\n".join(heading.format(n) for n in ("001", "002")))
         assert_runs(runner, repo)
+
+    FORM = "# Architecture Decision Records\n\n## 철학\n\n작게\n\n---\n\n<!-- `# ADR-001: 제목`처럼 양식 위에 쌓는다 -->\n\n{}# ADR-NNN: [결정 제목]\n\n## 개요 (required)\n\n[요약]\n"
+
+    def test_form_at_the_bottom_is_not_a_decision(self, runner, repo, record):
+        record()
+        (repo / "docs" / "ADR.md").write_text(self.FORM.format(""))
+        assert_runs(runner, repo)
+
+    def test_decisions_above_the_form_are_counted(self, runner, repo, record, capsys):
+        record()
+        (repo / "docs" / "ADR.md").write_text(self.FORM.format("# ADR-001: ADR-002로 대체됨\n\n# ADR-002: 파일 저장\n\n## 개요 (required)\n\n내용\n\n"))
+        out = assert_blocked(runner, repo, capsys, "ADR-001 기록이 없습니다", "ADR-002 기록이 없습니다")
+        assert "NNN" not in out
 
     def test_heading_with_extra_spaces_is_checked(self, runner, repo, record, capsys):
         record(adrs=())
@@ -1832,6 +1960,14 @@ class TestDeviation:
         assert all(f'step{num}-deviation-output.json' in prompt and '"없음"' in prompt for num, prompt in calls)
         assert not any(str(record.path) in prompt or "기록 파일" in prompt for _, prompt in calls)
 
+    def test_no_rule_sends_reasons_to_the_committed_summary(self, runner, repo, record):
+        record(decision())
+        calls = fake_agent(runner, self.ok(repo, 0), self.ok(repo, 1))
+        run_phase(runner, repo)
+        for num, prompt in calls:
+            assert "summary에 이유를 적어라" not in prompt
+            assert f"꼭 바꿔야 하면 step{num}-deviation-output.json에 이유를 적어라" in prompt
+
     @pytest.mark.parametrize("fields", [{}, {"deviation": ""}, {"deviation": " \n"}, {"deviation": None}, {"deviation": "-"}, {"deviation": []},
                                         {"deviation": True}, {"deviation": 1}, {"deviation": ["파일로 바꿨다"]},
                                         {"deviation": "[확인 필요]"}, {"deviation": "파일로 바꿨다. 이유는 [확인 필요: 사용자]"}])
@@ -1874,6 +2010,41 @@ class TestDeviation:
         fake_agent(runner, self.ok(repo, 0, "없음."), self.ok(repo, 1))
         run_phase(runner, repo)
         assert "달라진 점" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("text", [
+        "없음", "없음.", "- 없음", '"없음"', "**없음**", "없다", "없습니다.", "달라진 점 없음", "달라진 점은 없습니다", "계획과 달라진 점 없음",
+        "지시나 docs와 다른 점이 없다.", "해당 없음", "해당 사항 없음", "없음. 지시대로 만들었다", "없음. 지시대로 만들었다.", "없음 (계획대로 구현함)",
+        "달라진 점 없음. 지시와 docs대로 구현했습니다.", "지시대로 구현했다", "없음\n지시대로 만들었다", "없음\n이유: 지시대로 만들었다",
+    ])
+    def test_words_for_nothing_changed_are_not_counted(self, text):
+        assert ex.StepExecutor._split_changes(text) == []
+
+    @pytest.mark.parametrize("text", [
+        "없음. 다만 X를 Y로 바꿨다", "없음, 하지만 로그를 뺐다", "없음. 지시대로 만들었다. 다만 X를 Y로 바꿨다", "달라진 점 없음 (로그만 뺐다)",
+        "지시대로 만들지 않았다", "지시대로 만들지않았다", "지시대로 만들 수 없음", "쓰기 권한 없음", "해당 API 없음", "없음 처리를 추가했다", "이유 없음을 허용했다",
+        "거의 없음", "지시대로 만들었지만 로그를 뺐다", "다른 점: 로그를 뺐다",
+    ])
+    def test_anything_else_is_counted(self, text):
+        assert ex.StepExecutor._split_changes(text) == [text]
+
+    @pytest.mark.parametrize("text, changes", [
+        ("파일로 저장했다\n이유: 권한이 없었다", ["파일로 저장했다 — 이유: 권한이 없었다"]),
+        ("- 파일로 저장했다\n  - 이유 : 권한이 없었다\n- 로그를 뺐다\n  이유: 겹쳤다", ["파일로 저장했다 — 이유 : 권한이 없었다", "로그를 뺐다 — 이유: 겹쳤다"]),
+        ("파일로 저장했다\n\n이유: A\n이유: B", ["파일로 저장했다 — 이유: A — 이유: B"]),
+        ("이유: 권한이 없었다", ["이유: 권한이 없었다"]),
+        ("없음\n이유: X를 Y로 바꿨다", ["없음 — 이유: X를 Y로 바꿨다"]),
+        ("로그를 뺐다\n이유를 모르는 오류가 있다", ["로그를 뺐다", "이유를 모르는 오류가 있다"]),
+        ("없음\n다만 X를 Y로 바꿨다", ["다만 X를 Y로 바꿨다"]),
+    ])
+    def test_reason_on_the_next_line_belongs_to_the_change(self, text, changes):
+        assert ex.StepExecutor._split_changes(text) == changes
+
+    def test_nothing_changed_in_other_words_completes(self, runner, repo, record):
+        record(decision())
+        fake_agent(runner, self.ok(repo, 0, "없음. 지시대로 만들었다"), self.ok(repo, 1, "해당 없음"))
+        fake_reviewer(runner, found(("달라진 점 없음", "")), "[]")
+        run_phase(runner, repo)
+        assert "changes" not in (repo / "phases" / "0-mvp" / "index.json").read_text()
 
     def test_resume_confirms_only_with_the_field(self, runner, repo, record):
         record(decision())
@@ -2130,7 +2301,7 @@ class TestReasonsStayPrivate:
             return "[]"
 
         def locked(*args):
-            if args[0] == "reset" and "-q" in args:
+            if args[0] == "rm":
                 return subprocess.CompletedProcess(args, 128, "", "fatal: index.lock exists")
             return real(*args)
 
@@ -2811,6 +2982,120 @@ class TestFinishGate:
             run_phase(resume(repo), repo)
             assert json.loads(top.read_text())["phases"][1]["status"] == "completed"
 
+    def fill(self, repo, record):
+        record.path.write_text(record.path.read_text().replace("### 5-2.", results(f"0-mvp step 1-1: 파일로 저장 {TestChangeNumbers.CONFIRMED}") + "### 5-2."))
+
+    def rerun(self, repo, *actions):
+        """push까지 하도록 다시 실행하는 실행기와, 그때 돌린 AC의 목록."""
+        again = resume(repo)
+        again._auto_push = True
+        calls, ran, real = fake_agent(again, *actions), [], again._gate
+        again._gate = lambda num: ran.append(num) or real(num)
+        return again, calls, ran
+
+    @pytest.mark.parametrize("commit", [False, True])
+    def test_code_broken_after_the_stop_is_not_completed(self, runner, repo, record, remote, capsys, commit):
+        self.halt(runner, repo, record)
+        self.fill(repo, record)
+        (repo / "a.txt").write_text("bad")
+        if commit:
+            git(repo, "commit", "-qam", "user edit")
+        for _ in range(2):
+            capsys.readouterr()
+            again, calls, ran = self.rerun(repo)
+            stops(again, repo, 1)
+            out = capsys.readouterr().out
+            assert calls == [] and ran == [0, 1]
+            assert "Step 0 (first): AC 실패" in out and "Step 1" not in out.split("기록할 것")[0]
+            assert "completed_at" not in read_index(repo) and git(remote, "branch", "--list") == ""
+            assert json.loads((repo / "phases" / "index.json").read_text())["phases"][0]["status"] == "pending"
+        assert "AC 실패" in output_of(repo)["attempts"][0]
+        (repo / "a.txt").write_text("ok again")
+        again, calls, ran = self.rerun(repo)
+        run_phase(again, repo)
+        assert calls == [] and ran == [0, 1]
+        assert git(remote, "show", "feat-mvp:a.txt") == "ok again"
+
+    def test_docs_and_record_only_do_not_run_the_ac(self, runner, repo, record, remote):
+        self.halt(runner, repo, record)
+        self.fill(repo, record)
+        (repo / "docs" / "ADR.md").write_text(adr_doc("ADR-001: 저장소") + "더 적음\n")
+        (repo / "CLAUDE.md").write_text("# Rules 2")
+        again, calls, ran = self.rerun(repo)
+        run_phase(again, repo)
+        assert calls == [] and ran == [] and "completed_at" in read_index(repo)
+
+    def test_ac_passed_once_is_not_run_again_for_the_record(self, runner, repo, record, remote):
+        """고친 코드로 AC를 통과했지만 기록이 다시 모자라 멈췄으면, 그다음에는 기록만 채우면 된다."""
+        self.halt(runner, repo, record)
+        self.fill(repo, record)
+        (repo / "new.txt").write_text("more")
+        again, calls, ran = self.rerun(repo)
+        real = again._recheck_acs
+
+        def then_lose_an_answer():
+            real()
+            record.path.write_text(record.path.read_text().replace("30분", ""))
+
+        again._recheck_acs = then_lose_an_answer
+        stops(again, repo, 3)
+        assert ran == [0, 1]
+        record.path.write_text(record.path.read_text().replace("| 세는 시간 |  |", "| 세는 시간 | 30분 |"))
+        again, calls, ran = self.rerun(repo)
+        run_phase(again, repo)
+        assert calls == [] and ran == [] and git(remote, "show", "feat-mvp:new.txt") == "more"
+
+    def test_redoing_one_step_after_the_stop_checks_the_others(self, runner, repo, record, remote, capsys):
+        """검토가 찾은 변경을 빼려고 앞 step을 다시 시키면, 그 뒤 step의 AC도 다시 본다."""
+        self.halt(runner, repo, record)
+        self.fill(repo, record)
+        report(repo, 0, "pending")
+
+        def act(step):
+            (repo / "b.txt").unlink()
+            done(repo, 0)(step)
+
+        again, calls, ran = self.rerun(repo, act)
+        stops(again, repo, 1)
+        assert [c[0] for c in calls] == [0] and ran == [0, 0, 1]
+        assert "Step 1 (second): AC 실패" in capsys.readouterr().out
+        assert "completed_at" not in read_index(repo) and git(remote, "branch", "--list") == ""
+
+    def test_code_changed_after_completion_is_not_compared(self, runner, repo, record, remote):
+        """완료한 뒤의 변경은 다른 계획의 것일 수 있다. 한 step만 다시 시켜도 나머지 AC를 다시 돌리지 않는다."""
+        self.halt(runner, repo, record)
+        self.fill(repo, record)
+        run_phase(self.rerun(repo)[0], repo)
+        (repo / "other.txt").write_text("다음 계획")
+        report(repo, 1, "pending")
+        again, calls, ran = self.rerun(repo, done(repo, 1))
+        run_phase(again, repo)
+        assert [c[0] for c in calls] == [1] and ran == [1]
+
+    def test_steps_confirmed_in_this_run_are_not_checked_twice(self, runner, repo, record):
+        record(decision())
+        ran, real = [], runner._gate
+        runner._gate = lambda num: ran.append(num) or real(num)
+        assert_runs(runner, repo)
+        assert ran == [0, 1]
+
+    def test_unreadable_code_state_runs_the_ac(self, runner, repo, record, remote):
+        self.halt(runner, repo, record)
+        self.fill(repo, record)
+        again, calls, ran = self.rerun(repo)
+        again._code_id = MagicMock(side_effect=ValueError("git add 실패"))
+        run_phase(again, repo)
+        assert calls == [] and ran == [0, 1]
+
+    def test_off_completes_as_before(self, runner, repo):
+        fake_agent(runner, work(repo, "a.txt", "ok"), work(repo, "b.txt", "ok"))
+        run_phase(runner, repo)
+        (repo / "a.txt").write_text("bad")
+        again, calls, ran = self.rerun(repo)
+        again._auto_push = False
+        run_phase(again, repo)
+        assert ran == [] and git(repo, "show", "HEAD:a.txt") == "bad"
+
     def test_answers_removed_during_the_run_are_noticed(self, runner, repo, record, capsys):
         record(decision())
 
@@ -2821,3 +3106,166 @@ class TestFinishGate:
         fake_agent(runner, done(repo, 0), act)
         stops(runner, repo, 3)
         assert "4절 '값'" in capsys.readouterr().out
+
+
+class TestProtectedFilesAreRestored:
+    """기록을 켜면 바뀐 보호 파일을 실행기가 실행 시작 때 내용으로 되돌린다. git checkout은 커밋하지 않은 ADR을 지운다."""
+
+    NEW = "\n## ADR-002: 아직 커밋하지 않은 결정\n"
+
+    @pytest.fixture
+    def uncommitted(self, repo, record):
+        """커밋하지 않은 새 ADR과 새 문서가 있는 상태로 시작한다. 시작할 때의 내용을 돌려준다."""
+        record(decision(), decision("ADR-002"))
+        adr, guide = repo / "docs" / "ADR.md", repo / "docs" / "GUIDE.md"
+        adr.write_text(adr.read_text() + self.NEW)
+        guide.write_text("커밋하지 않은 안내")
+        return {f.name: f.read_text() for f in (adr, guide)}
+
+    def spoil(self, repo):
+        (repo / "docs" / "ADR.md").write_text("바뀐 내용")
+        (repo / "docs" / "GUIDE.md").unlink()
+        (repo / "docs" / "EXTRA.md").write_text("새 문서")
+
+    def docs(self, repo):
+        return {f.name: f.read_text() for f in (repo / "docs").iterdir()}
+
+    def kept(self, repo, prefix="changed"):
+        return sorted((repo / ".git" / "harness-protected").glob(f"{prefix}-*"))
+
+    def test_start_contents_come_back_and_the_changed_ones_are_kept(self, runner, repo, uncommitted, capsys):
+        seen = []
+
+        def tamper(step):
+            self.spoil(repo)
+            done(repo, 0)(step)
+
+        def look(step):
+            seen.append(self.docs(repo))
+            done(repo, 0)(step)
+
+        calls = fake_agent(runner, tamper, look, done(repo, 1))
+        run_phase(runner, repo)
+        assert [c[0] for c in calls] == [0, 0, 1]
+        assert "보호 파일 변경: docs/ADR.md, docs/EXTRA.md, docs/GUIDE.md" in calls[1][1]
+        assert "git checkout" not in calls[1][1] and "되돌렸다" in calls[1][1]
+        assert seen == [uncommitted] and self.docs(repo) == uncommitted
+        [kept] = self.kept(repo)
+        assert {f.name: f.read_text() for f in (kept / "docs").iterdir()} == {"ADR.md": "바뀐 내용", "EXTRA.md": "새 문서"}
+        out = capsys.readouterr().out
+        assert str(kept) in out.split("기록할 것")[0] and str(kept) in out.split("기록할 것")[1]
+        assert str(kept) not in calls[1][1] and str(kept) in output_of(repo)["attempts"][0]
+        assert self.NEW.strip() in git(repo, "show", "HEAD:docs/ADR.md")
+        assert self.kept(repo, "start") == []
+
+    @pytest.mark.parametrize("end", ["status", "blocked", "timeout", "interrupt", "commit"])
+    def test_restored_however_the_attempt_ends(self, runner, repo, uncommitted, end):
+        def act(step):
+            self.spoil(repo)
+            if end == "timeout":
+                raise subprocess.TimeoutExpired("claude", 1800)
+            if end == "interrupt":
+                raise KeyboardInterrupt
+            if end == "commit":
+                git(repo, "add", "-A")
+                git(repo, "commit", "-qm", "agent")
+            report(repo, 0, "blocked" if end == "blocked" else "error")
+
+        runner.MAX_RETRIES = 1
+        fake_agent(runner, act)
+        with pytest.raises(KeyboardInterrupt if end == "interrupt" else SystemExit):
+            run_phase(runner, repo)
+        assert self.docs(repo) == uncommitted and len(self.kept(repo)) == 1
+        assert log(repo) == ["docs", "init"]
+
+    def test_mode_and_bytes_come_back(self, runner, repo, uncommitted):
+        hook = repo / ".claude" / "hooks" / "guard.sh"
+        hook.parent.mkdir(parents=True)
+        hook.write_bytes(b"\xff\r\n")
+        hook.chmod(0o755)
+        fake_agent(runner, lambda step: (hook.unlink(), done(repo, 0)(step)), done(repo, 0), done(repo, 1))
+        run_phase(runner, repo)
+        assert hook.read_bytes() == b"\xff\r\n" and os.access(hook, os.X_OK)
+
+    def test_killed_run_leaves_the_start_contents_to_find(self, runner, repo, uncommitted, capsys):
+        """kill -9로 죽으면 되돌릴 틈이 없다. 다음 실행은 ADR이 빠진 docs로 구현하지 않고, 시작할 때의 내용이 어디 있는지 알려 준다."""
+        fake_agent(runner, lambda step: self.spoil(repo))
+        runner._undo_agent_commits = MagicMock(side_effect=SystemExit(9))
+        runner._drop_start_copy = lambda: None
+        stops(runner, repo, 9)
+        capsys.readouterr()
+        calls = fake_agent(again := resume(repo))
+        stops(again, repo, 1)
+        [kept] = self.kept(repo, "interrupted")
+        out = capsys.readouterr().out
+        assert calls == [] and f"docs/ADR.md, docs/EXTRA.md, docs/GUIDE.md. 시작할 때의 내용: {kept}" in out
+        for name, text in uncommitted.items():
+            assert (kept / "docs" / name).read_text() == text
+            (repo / "docs" / name).write_text(text)
+        run_phase(resume_with(repo, done(repo, 0), done(repo, 1)), repo)
+        assert str(kept) not in capsys.readouterr().out and self.NEW.strip() in git(repo, "show", "HEAD:docs/ADR.md")
+        assert self.kept(repo, "start") == []
+
+    def test_lost_adr_is_told_before_the_record_check_blames_the_record(self, runner, repo, uncommitted, record, capsys):
+        """5-4절에 적은 ADR이 강제 종료로 사라졌으면, 기록이 틀렸다고 하기 전에 사본을 알려 준다."""
+        fake_agent(runner, lambda step: self.spoil(repo))
+        runner._undo_agent_commits = MagicMock(side_effect=SystemExit(9))
+        runner._drop_start_copy = lambda: None
+        stops(runner, repo, 9)
+        record.path.write_text(record.path.read_text().replace("30분", ""))
+        capsys.readouterr()
+        stops(resume(repo), repo, 1)
+        out = capsys.readouterr().out
+        assert str(self.kept(repo, "interrupted")[0]) in out and "기록 검사" not in out
+
+    def test_killed_run_then_turned_off_runs_as_before(self, runner, repo, uncommitted, capsys):
+        fake_agent(runner, lambda step: self.spoil(repo))
+        runner._undo_agent_commits = MagicMock(side_effect=SystemExit(9))
+        runner._drop_start_copy = lambda: None
+        stops(runner, repo, 9)
+        git(repo, "config", "--unset", "harness.record")
+        capsys.readouterr()
+        run_phase(resume_with(repo, work(repo, "a.txt", "ok"), work(repo, "b.txt", "ok")), repo)
+        assert "harness-protected" not in capsys.readouterr().out and len(self.kept(repo, "start")) == 1
+
+    def test_killed_run_without_changes_is_silent(self, runner, repo, uncommitted, capsys):
+        fake_agent(runner, MagicMock(side_effect=SystemExit(9)))
+        runner._drop_start_copy = lambda: None
+        stops(runner, repo, 9)
+        assert len(self.kept(repo, "start")) == 1
+        capsys.readouterr()
+        run_phase(resume_with(repo, done(repo, 0), done(repo, 1)), repo)
+        assert list((repo / ".git" / "harness-protected").iterdir()) == []
+        assert "harness-protected" not in capsys.readouterr().out
+
+    def test_edit_during_the_review_becomes_the_new_start(self, runner, repo, uncommitted):
+        """검토 중에 사용자가 고친 문서는 그대로 두고, 그 뒤의 step이 바꾸면 그 내용으로 되돌린다."""
+        def edit():
+            (repo / "docs" / "GUIDE.md").write_text("검토 중에 고침")
+            return "[]"
+
+        def tamper(step):
+            self.spoil(repo)
+            done(repo, 1)(step)
+
+        fake_agent(runner, done(repo, 0), tamper, done(repo, 1))
+        fake_reviewer(runner, edit, "[]", "[]")
+        run_phase(runner, repo)
+        assert self.docs(repo) == {**uncommitted, "GUIDE.md": "검토 중에 고침"}
+
+    def test_off_leaves_it_to_the_agent_as_before(self, runner, repo):
+        (repo / "CLAUDE.md").write_text("# 커밋하지 않은 규칙")
+
+        def tamper(step):
+            (repo / "CLAUDE.md").write_text("# 바뀐 규칙")
+            work(repo, "a.txt", "ok")(step)
+
+        def restore(step):
+            assert (repo / "CLAUDE.md").read_text() == "# 바뀐 규칙"
+            (repo / "CLAUDE.md").write_text("# 커밋하지 않은 규칙")
+            work(repo, "a.txt", "ok")(step)
+
+        calls = fake_agent(runner, tamper, restore, work(repo, "b.txt", "ok"))
+        run_phase(runner, repo)
+        assert "추적 중인 파일은 `git checkout -- <파일>`로 되돌리고" in calls[1][1]
+        assert not (repo / ".git" / "harness-protected").exists()
