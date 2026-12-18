@@ -1150,6 +1150,27 @@ RECORD_FACTS = f"""\
 """
 
 
+def priority(rivals="알림, 재고 화면", criteria="매일 쓰는 것 먼저", who="나"):
+    """기록 5-2절의 우선순위 한 건."""
+    return (
+        f"### 5-2. 할 일의 순서를 정한 일: 첫 기능 (2026-01-02)\n\n"
+        f"- ★ 겨룬 과제: {rivals}\n"
+        f"- ★ 결정 기준: {criteria}\n"
+        f"- 먼저 한 것과 미룬 것:\n"
+        f"- ★ 그 결정을 내가 했는지 팀이 했는지: {who}\n\n"
+    )
+
+
+def next_plan(name="0-mvp", used="직원 1명이 매일", checked="시간이 줄었다고 함", widen="아니요, 같은 가게"):
+    """기록 5-3절의 새 계획 한 건."""
+    return (
+        f"### 5-3. 새 계획을 시작한 일: {name} (2026-02-03)\n\n"
+        f"- ★ 지난번에 만든 것을 실제로 누가, 얼마나 썼나: {used}\n"
+        f"- ★ 문제가 해결됐는지 고객에게 확인했나, 무엇이라고 했나: {checked}\n"
+        f"- ★ 이번에 대상을 넓히나, 넓힌다면 누구이고 왜인가: {widen}\n\n"
+    )
+
+
 def decision(adr="ADR-001", big="예", **answers):
     """기록 5-1절의 결정 한 건. answers로 칸의 내용을 바꾼다."""
     a = {name: f"답 {SAID}" for name in ("dropped", "criteria", "lost", "who")}
@@ -1177,8 +1198,8 @@ def record(repo, tmp_path):
     path.parent.mkdir()
     git(repo, "config", "harness.record", str(path))
 
-    def write(*entries, adrs=("ADR-001: 저장소",), facts=RECORD_FACTS):
-        path.write_text(facts + "\n## 5. 결정\n\n" + "".join(entries) + "## 6. 막힌 일\n")
+    def write(*entries, adrs=("ADR-001: 저장소",), facts=RECORD_FACTS, order=priority()):
+        path.write_text(facts + "\n## 5. 결정\n\n" + "".join(entries) + order + "## 6. 막힌 일\n")
         (repo / "docs").mkdir(exist_ok=True)
         (repo / "docs" / "ADR.md").write_text(adr_doc(*adrs))
         git(repo, "add", "-A")
@@ -1316,6 +1337,98 @@ class TestRecordFacts:
     def test_not_measured_is_an_answer(self, runner, repo, record, row):
         record(decision(), facts=RECORD_FACTS.replace("| 세는 시간 | 30분 | 1회 | 수작업 |", row))
         assert_runs(runner, repo)
+
+
+class TestRecordPriority:
+    """첫 실행 전에 한 건만 있으면 된다."""
+
+    FIELDS = [("rivals", "겨룬 과제"), ("criteria", "결정 기준"), ("who", "그 결정을 내가 했는지")]
+
+    @pytest.mark.parametrize("field, name", FIELDS)
+    @pytest.mark.parametrize("left", ["", "[확인 필요: 물을 것]", SAID])
+    def test_unanswered_blocks(self, runner, repo, record, capsys, field, name, left):
+        record(decision(), order=priority(**{field: left}))
+        out = assert_blocked(runner, repo, capsys, f"5-2절 '{name}'")
+        assert out.count("5-2절") == 1
+
+    def test_missing_entry_blocks(self, runner, repo, record, capsys):
+        record(decision(), order="")
+        assert_blocked(runner, repo, capsys, *[f"5-2절 '{name}'" for _, name in self.FIELDS])
+
+    @pytest.mark.parametrize("answer", ["없음", "안 함", "기억 안 남", "해당 없음"])
+    def test_no_fact_answers_run(self, runner, repo, record, answer):
+        record(decision(), order=priority(answer, answer, answer))
+        assert_runs(runner, repo)
+
+    @pytest.mark.parametrize("order", [priority() + priority(criteria=""), priority("", "", "") + priority()])
+    def test_one_complete_entry_is_enough(self, runner, repo, record, order):
+        record(decision(), order=order)
+        assert_runs(runner, repo)
+
+
+class TestRecordNextPlan:
+    """계획 하나는 phases/ 아래 폴더 하나다. 실행한 적이 있으면 index.json에 created_at이 있다."""
+
+    FIELDS = [("used", "지난번에 만든 것을"), ("checked", "문제가 해결됐는지"), ("widen", "이번에 대상을 넓히나")]
+
+    @pytest.fixture
+    def earlier(self, repo):
+        """앞서 실행한 계획."""
+        d = repo / "phases" / "0-old"
+        d.mkdir()
+        (d / "index.json").write_text(json.dumps({"phase": "0-old", "steps": [], "created_at": "2026-01-01T00:00:00+0900"}))
+
+    @pytest.mark.parametrize("field, name", FIELDS)
+    @pytest.mark.parametrize("left", ["", "[확인 필요: 물을 것]", SAID])
+    def test_unanswered_blocks(self, runner, repo, record, earlier, capsys, field, name, left):
+        record(decision(), next_plan(**{field: left}))
+        out = assert_blocked(runner, repo, capsys, f"5-3절 0-mvp '{name}'")
+        assert out.count("5-3절") == 1
+
+    @pytest.mark.parametrize("entries", [
+        [],
+        [next_plan("0-old")],
+        [next_plan("0-mvp-2")],
+        [next_plan("0-old (0-mvp 다음)")],
+    ])
+    def test_entry_of_this_plan_is_required(self, runner, repo, record, earlier, capsys, entries):
+        record(decision(), *entries)
+        assert_blocked(runner, repo, capsys, "### 5-3. 새 계획을 시작한 일: 0-mvp")
+
+    def test_answered_runs(self, runner, repo, record, earlier):
+        record(decision(), next_plan("0-old", used=""), next_plan())
+        assert_runs(runner, repo)
+
+    @pytest.mark.parametrize("answer", ["없음", "안 함", "기억 안 남", "해당 없음"])
+    def test_no_fact_answers_run(self, runner, repo, record, earlier, answer):
+        record(decision(), next_plan(used=answer, checked=answer, widen=answer))
+        assert_runs(runner, repo)
+
+    def test_first_plan_is_not_asked(self, runner, repo, record):
+        """다른 계획이 있어도 아직 실행하지 않았으면 이번이 첫 계획이다."""
+        (repo / "phases" / "1-later").mkdir()
+        (repo / "phases" / "1-later" / "index.json").write_text(json.dumps({"phase": "1-later", "steps": []}))
+        (repo / "phases" / "notes").mkdir()
+        record(decision())
+        assert_runs(runner, repo)
+
+    def test_rerun_of_same_plan_is_not_asked(self, runner, repo, record, earlier):
+        """이미 시작한 계획이 실패로 멈췄다가 다시 실행되면, 답이 지워졌어도 묻지 않는다."""
+        record(decision(), next_plan())
+        fake_agent(runner, *[work(repo, "a.txt", "bad")] * 3)
+        with pytest.raises(SystemExit):
+            run_phase(runner, repo)
+        report(repo, 0, "pending")
+        record.path.write_text(record.path.read_text().replace(next_plan(), ""))
+        with patch.object(ex, "ROOT", repo):
+            again = ex.StepExecutor("0-mvp")
+        calls = fake_agent(again, work(repo, "a.txt", "ok"), work(repo, "b.txt", "ok"))
+        run_phase(again, repo)
+        assert [c[0] for c in calls] == [0, 1]
+
+    def test_not_asked_when_record_is_off(self, runner, repo, earlier, capsys):
+        assert_runs(runner, repo)
+        assert "기록" not in capsys.readouterr().out
 
 
 class TestRecordDecisions:

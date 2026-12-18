@@ -83,6 +83,8 @@ class StepExecutor:
     # 기록 파일에서 검사하는 칸. (절 번호, 칸 이름의 앞부분)
     RECORD_FACTS = (("2", "이 서비스나 조직은"), ("2", "그때 이 문제가 왜 중요했나"),
                     ("2", "어떤 의문에서 시작했나"), ("3", "발견 경로"))
+    RECORD_PRIORITY = ("겨룬 과제", "결정 기준", "그 결정을 내가 했는지")
+    RECORD_NEXT_PLAN = ("지난번에 만든 것을", "문제가 해결됐는지", "이번에 대상을 넓히나")
     RECORD_DECISION = ("버린 후보", "판단 기준", "이 선택으로 잃은 것", "결정한 사람")
     TZ = timezone(timedelta(hours=9))
 
@@ -256,7 +258,7 @@ class StepExecutor:
         return any(p.samefile(r) for r in roots if r.exists() for p in parents if p.exists())
 
     def _record_errors(self, text: str) -> list:
-        """1~4절의 시작 전 사실과, ADR마다 5-1절의 같은 번호 칸을 검사한다."""
+        """1~4절의 시작 전 사실, 5-2절의 우선순위, 5-3절의 새 계획, ADR마다 5-1절의 같은 번호 칸을 검사한다."""
         text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
         sections = dict(re.findall(r"^## (\d+)\.[^\n]*\n(.*?)(?=^#{1,2} |\Z)", text, re.M | re.S))
 
@@ -266,6 +268,10 @@ class StepExecutor:
                   for num, name in self.RECORD_FACTS]
         facts.append(("4절 '값'", self._baseline_problem(sections.get("4", ""))))
         errors = [f"{where}: {problem}" for where, problem in facts if problem]
+
+        orders = re.findall(r"^### 5-2\.(.*?)(?=^#{1,3} |\Z)", text, re.M | re.S)
+        errors += [f"5-2절 {p}" for p in self._entry_problems(orders, self.RECORD_PRIORITY)]
+        errors += [f"5-3절 {self._phase_dir.name} {p}" for p in self._next_plan_problems(text)]
 
         before = re.search(r"^- 기록을 켜기 전 마지막 ADR:[ \t]*ADR-(\d+)", sections.get("5", ""), re.M)
         entries = re.findall(r"^### 5-1\. 방법을 고른 일:[ \t]*ADR-(\d+)(.*?)(?=^#{1,3} |\Z)", text, re.M | re.S)
@@ -278,6 +284,26 @@ class StepExecutor:
                 problems = [f"기록이 없습니다. 5-1절에 '### 5-1. 방법을 고른 일: ADR-{num:03d} <제목>'으로 적습니다"]
             errors += [f"ADR-{num:03d} {p}" for p in problems]
         return errors
+
+    def _next_plan_problems(self, text: str) -> list:
+        """앞서 실행한 계획이 있으면 새 계획의 첫 실행 전에 5-3절의 답을 본다.
+        계획 하나는 phases/ 아래 폴더 하나이고, 한 번이라도 실행했으면 index.json에 created_at이 있다."""
+        ran = [p for p in self._phases_dir.glob("*/index.json") if "created_at" in self._read_json(p)]
+        if not ran or self._index_file in ran:
+            return []
+        heading = f"### 5-3. 새 계획을 시작한 일: {self._phase_dir.name}"
+        bodies = re.findall(rf"^{re.escape(heading)}(?!\S)(.*?)(?=^#{{1,3}} |\Z)", text, re.M | re.S)
+        if not bodies:
+            return [f"기록이 없습니다. '{heading} (<날짜>)'로 적습니다"]
+        return self._entry_problems(bodies, self.RECORD_NEXT_PLAN)
+
+    def _entry_problems(self, bodies: list, names: tuple) -> list:
+        """names 칸의 빠진 답. 여러 건이면 가장 많이 채운 한 건만 본다."""
+        problems = []
+        for body in bodies or [""]:
+            answers = [(name, self._answer_problem(self._record_field(body, name))) for name in names]
+            problems.append([f"'{name}': {problem}" for name, problem in answers if problem])
+        return min(problems, key=len)
 
     def _adr_numbers(self) -> list:
         """docs/ADR.md의 ADR 번호. 제목을 채우지 않은 템플릿 예시는 뺀다."""
