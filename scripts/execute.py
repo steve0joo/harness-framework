@@ -33,6 +33,9 @@ AC_HEADER = re.compile(r"^##\s+Acceptance Criteria\s*$")
 SECTION_END = re.compile(r"^#{1,2}\s")
 FENCE = re.compile(r"^\s*(`{3,})\s*(\S*)")
 
+# 기록 파일의 칸: 맨 앞 칸에서 시작하는 `- ★ 이름: 내용`. 다음 칸이 나올 때까지가 내용이다.
+RECORD_FIELD = re.compile(r"^- [★◇ ]*([^:\[\n]+):(.*?)(?=^- [★◇ ]*[^:\[\n]+:|\Z)", re.M | re.S)
+
 
 @contextlib.contextmanager
 def progress_indicator(label: str):
@@ -77,6 +80,10 @@ class StepExecutor:
                  "scripts/execute.py", "CLAUDE.md", "docs")
     FEAT_MSG = "feat({phase}): step {num} — {name}"
     CHORE_MSG = "chore({phase}): step {num} output"
+    # 기록 파일에서 검사하는 칸. (절 번호, 칸 이름의 앞부분)
+    RECORD_FACTS = (("2", "이 서비스나 조직은"), ("2", "그때 이 문제가 왜 중요했나"),
+                    ("2", "어떤 의문에서 시작했나"), ("3", "발견 경로"))
+    RECORD_DECISION = ("버린 후보", "판단 기준", "이 선택으로 잃은 것", "결정한 사람")
     TZ = timezone(timedelta(hours=9))
 
     def __init__(self, phase_dir_name: str, *, auto_push: bool = False):
@@ -86,6 +93,7 @@ class StepExecutor:
         self._phase_dir_name = phase_dir_name
         self._top_index_file = self._phases_dir / "index.json"
         self._auto_push = auto_push
+        self._record: Optional[Path] = None  # 기록을 켰을 때만 _check_record가 채운다
 
         if not self._phase_dir.is_dir():
             print(f"ERROR: {self._phase_dir} not found")
@@ -106,12 +114,16 @@ class StepExecutor:
         self._check_tools()
         self._check_blockers()
         self._checkout_branch()
+        self._check_record()
         guardrails = self._load_guardrails()
         self._load_acs()
         self._freeze_protected()
         self._ensure_created_at()
-        self._execute_all_steps(guardrails)
-        self._finalize()
+        try:
+            self._execute_all_steps(guardrails)
+            self._finalize()
+        finally:
+            self._remind_record()
 
     # --- timestamps ---
 
@@ -205,6 +217,134 @@ class StepExecutor:
                 break
         self._write_json(self._top_index_file, top)
 
+    # --- 기록 (git config harness.record를 설정한 저장소에서만) ---
+
+    def _check_record(self):
+        """기록 파일에 빠진 답이 있으면 모두 보여 주고 실행하지 않는다.
+        키가 없을 때만 꺼진 것으로 본다. 값이 비었거나 읽지 못하면 막는다."""
+        r = self._run_git("config", "--local", "--get", "harness.record")
+        if r.returncode == 1:
+            return
+        value = r.stdout.strip()
+        path = Path(value)
+        if r.returncode != 0:
+            errors = [f"git config harness.record를 읽지 못했습니다: {r.stderr.strip()}"]
+        elif not path.is_absolute():
+            errors = [f"git config harness.record의 값이 절대 경로가 아닙니다: '{value}'"]
+        elif self._inside_repo(path):
+            errors = [f"기록 파일이 이 저장소 안에 있습니다. 저장소 밖으로 옮기세요: {path}"]
+        else:
+            try:
+                errors = self._record_errors(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                errors = [f"기록을 읽지 못했습니다: {e}"]
+
+        if errors:
+            print("\n  ERROR: 기록 검사를 통과하지 못해 실행하지 않습니다.")
+            for e in errors:
+                print(f"    - {e}")
+            print("  대화에 없는 답은 사용자에게 묻는다. 지어내지 않는다.")
+            sys.exit(1)
+        self._record = path
+
+    def _inside_repo(self, path: Path) -> bool:
+        """대소문자만 다른 경로와 심볼릭 링크도 잡도록 문자열이 아니라 samefile로 견준다.
+        같은 저장소의 다른 worktree도 저장소 안이다."""
+        listed = self._run_git("worktree", "list", "--porcelain").stdout.splitlines()
+        roots = [Path(self._root)] + [Path(line[len("worktree "):]) for line in listed if line.startswith("worktree ")]
+        parents = {*Path(os.path.normpath(path)).parents, *path.resolve().parents}
+        return any(p.samefile(r) for r in roots if r.exists() for p in parents if p.exists())
+
+    def _record_errors(self, text: str) -> list:
+        """1~4절의 시작 전 사실과, ADR마다 5-1절의 같은 번호 칸을 검사한다."""
+        text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+        sections = dict(re.findall(r"^## (\d+)\.[^\n]*\n(.*?)(?=^#{1,2} |\Z)", text, re.M | re.S))
+
+        crew = re.search(r"^\|[★◇ ]*팀 인원과 역할[^|\n]*\|([^|\n]*)", sections.get("1", ""), re.M)
+        facts = [("1절 '팀 인원과 역할'", self._answer_problem(crew.group(1) if crew else ""))]
+        facts += [(f"{num}절 '{name}'", self._answer_problem(self._record_field(sections.get(num, ""), name)))
+                  for num, name in self.RECORD_FACTS]
+        facts.append(("4절 '값'", self._baseline_problem(sections.get("4", ""))))
+        errors = [f"{where}: {problem}" for where, problem in facts if problem]
+
+        before = re.search(r"^- 기록을 켜기 전 마지막 ADR:[ \t]*ADR-(\d+)", sections.get("5", ""), re.M)
+        entries = re.findall(r"^### 5-1\. 방법을 고른 일:[ \t]*ADR-(\d+)(.*?)(?=^#{1,3} |\Z)", text, re.M | re.S)
+        for num in self._adr_numbers():
+            if before and num <= int(before.group(1)):
+                continue
+            bodies = [body for n, body in entries if int(n) == num]
+            problems = [p for body in bodies for p in self._decision_problems(body)]
+            if not bodies:
+                problems = [f"기록이 없습니다. 5-1절에 '### 5-1. 방법을 고른 일: ADR-{num:03d} <제목>'으로 적습니다"]
+            errors += [f"ADR-{num:03d} {p}" for p in problems]
+        return errors
+
+    def _adr_numbers(self) -> list:
+        """docs/ADR.md의 ADR 번호. 제목을 채우지 않은 템플릿 예시는 뺀다."""
+        adr_md = Path(self._root) / "docs" / "ADR.md"
+        if not adr_md.exists():
+            return []
+        headings = re.findall(r"^#+ ADR-(\d+)[: \t]*(.*)$", adr_md.read_text(encoding="utf-8"), re.M)
+        return sorted({int(n) for n, title in headings if not title.startswith(("[결정 제목]", "{결정 사항"))})
+
+    def _decision_problems(self, body: str) -> list:
+        """결정 한 건의 빠진 답. 큰 결정은 네 칸을 모두 보고, 나머지는 사용자가 확인했다는 표시만 본다."""
+        big = self._record_field(body, "큰 결정").strip()
+        if re.match(r"아니요\b", big):
+            return [] if self._has_source(big, "확인") else ["'큰 결정': (사용자 확인, YYYY-MM-DD) 표시가 없습니다"]
+        if not re.match(r"예\b", big):
+            return ["'큰 결정': 예 또는 아니요로 적지 않았습니다"]
+
+        problems = []
+        for name in self.RECORD_DECISION:
+            value = self._record_field(body, name)
+            problem = self._answer_problem(value)
+            if problem is None and not self._has_source(value, "말"):
+                problem = "(사용자 말, YYYY-MM-DD) 출처가 없습니다"
+            if problem:
+                problems.append(f"'{name}': {problem}")
+        # 들여쓰지 않은 `- 후보: …` 줄은 앞 칸의 내용이 아니라 다른 칸으로 읽히므로 따로 본다
+        known = (*self.RECORD_DECISION, "고른 것", "나중에 보니 맞았나")
+        problems += [f"'{name}': {self._answer_problem(value)}" for name, value in RECORD_FIELD.findall(body)
+                     if "[확인 필요" in value and not name.startswith(known)]
+        return problems
+
+    def _baseline_problem(self, section: str) -> Optional[str]:
+        """4절: 표의 모든 지표에 값이 있거나, 표 대신 쓴 문장이 있어야 한다. 재지 않았다는 답도 답이다."""
+        rows = re.findall(r"^\|([^|\n]*)\|([^|\n]*)", section, re.M)[2:]  # 머리글과 구분선을 뺀다
+        values = [value for name, value in rows if re.search(r"\w", name + value)]
+        prose = re.sub(r"^[|>].*$", "", section, flags=re.M)
+        return next(filter(None, map(self._answer_problem, values or [prose])), None)
+
+    @staticmethod
+    def _record_field(body: str, name: str) -> str:
+        return next((value for label, value in RECORD_FIELD.findall(body) if label.startswith(name)), "")
+
+    @staticmethod
+    def _answer_problem(value: str) -> Optional[str]:
+        """답이면 None. 괄호 안의 출처는 내용으로 세지 않는다."""
+        if "[확인 필요" in value:
+            return "[확인 필요]가 남아 있습니다"
+        if not re.search(r"\w", re.sub(r"\([^()]*\)", "", value)):
+            return "답이 없습니다"
+        return None
+
+    @staticmethod
+    def _has_source(value: str, kind: str) -> bool:
+        return re.search(rf"\(사용자 {kind}, *\d{{4}}-\d{{2}}-\d{{2}}[^()]*\)", value) is not None
+
+    def _remind_record(self):
+        """실행이 끝나거나 멈추면 지금 적을 절을 띄운다. 나중에는 되살리기 어렵다."""
+        if not self._record:
+            return
+        print(f"\n  기록할 것 → {self._record}")
+        print(f"    - 6절 막힌 일: 재시도·실패·blocked의 이유. phases/{self._phase_dir_name}/step*-output.json의 attempts")
+        print(f"    - 8절 실험과 측정")
+        print(f"    - 9절 AI를 쓴 일")
+        print(f"    - 14절 결과")
+        print(f"    - 15절 배운 점")
+        print(f"  다시 실행하기 전에 적는다. 파일과 대화에 없는 것만 사용자에게 묻고, 이유를 지어내지 않는다.")
+
     # --- guardrails & context ---
 
     def _load_guardrails(self) -> str:
@@ -270,6 +410,7 @@ class StepExecutor:
             print(f"  ERROR: {step_file} not found")
             sys.exit(1)
 
+        attempts = self._read_output(step_num).get("attempts")
         prompt = preamble + step_file.read_text()
         result = subprocess.run(
             ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "json", prompt],
@@ -286,11 +427,27 @@ class StepExecutor:
             "exitCode": result.returncode,
             "stdout": result.stdout, "stderr": result.stderr,
         }
+        if attempts:
+            output["attempts"] = attempts
         out_path = self._phase_dir / f"step{step_num}-output.json"
         with open(out_path, "w") as f:
             json.dump(output, f, indent=2, ensure_ascii=False)
 
         return output
+
+    def _read_output(self, step_num: int) -> dict:
+        try:
+            return self._read_json(self._phase_dir / f"step{step_num}-output.json")
+        except (OSError, ValueError):
+            return {"step": step_num}
+
+    def _keep_attempt(self, step_num: int, err_msg: str):
+        """기록을 켰으면 실패한 시도의 메시지를 stepN-output.json의 attempts에 쌓는다."""
+        if not self._record:
+            return
+        output = self._read_output(step_num)
+        output.setdefault("attempts", []).append(err_msg)
+        self._write_json(self._phase_dir / f"step{step_num}-output.json", output)
 
     # --- AC 계약 ---
 
@@ -422,13 +579,9 @@ class StepExecutor:
         with progress_indicator(f"Step {step_num}: AC 검증"):
             result = self._run_ac(self._acs[step_num])
 
-        out_path = self._phase_dir / f"step{step_num}-output.json"
-        try:
-            output = self._read_json(out_path)
-        except (OSError, ValueError):
-            output = {"step": step_num}
+        output = self._read_output(step_num)
         output["ac"] = result
-        self._write_json(out_path, output)
+        self._write_json(self._phase_dir / f"step{step_num}-output.json", output)
 
         if result["exitCode"] == 0 and not result["timedOut"]:
             return None
@@ -555,6 +708,7 @@ class StepExecutor:
                 else:
                     err_msg = str(s.get("error_message") or "Step did not update status")
 
+            self._keep_attempt(step_num, err_msg)
             s.pop("summary", None)
             if attempt < self.MAX_RETRIES:
                 s["status"] = "pending"
@@ -596,6 +750,7 @@ class StepExecutor:
                     self._confirm_step(index, step)
                     print(f"  ✓ Step {step['step']}: {step['name']} (재개 후 AC 통과)")
                     continue
+                self._keep_attempt(step["step"], prev_error)
                 step["status"] = "pending"
                 step.pop("summary", None)
                 print(f"  ↻ Step {step['step']}: 재개 후 AC 실패 — 에이전트로 이어 갑니다")
