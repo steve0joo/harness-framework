@@ -675,11 +675,11 @@ def report(root, num, status, **fields):
     p.write_text(json.dumps(idx, indent=2))
 
 
-def work(root, filename, content):
+def work(root, filename, content, **fields):
     """파일을 쓰고 completed를 보고하는 에이전트 동작."""
     def act(step):
         (root / filename).write_text(content)
-        report(root, step["step"], "completed", summary=f"{filename} 작성")
+        report(root, step["step"], "completed", summary=f"{filename} 작성", **fields)
     return act
 
 
@@ -1224,7 +1224,7 @@ def assert_blocked(runner, repo, capsys, *expected):
 
 
 def assert_runs(runner, repo):
-    calls = fake_agent(runner, work(repo, "a.txt", "ok"), work(repo, "b.txt", "ok"))
+    calls = fake_agent(runner, work(repo, "a.txt", "ok", deviation="없음"), work(repo, "b.txt", "ok", deviation="없음"))
     run_phase(runner, repo)
     assert [c[0] for c in calls] == [0, 1]
     assert "completed_at" in read_index(repo)
@@ -1422,9 +1422,7 @@ class TestRecordNextPlan:
         record.path.write_text(record.path.read_text().replace(next_plan(), ""))
         with patch.object(ex, "ROOT", repo):
             again = ex.StepExecutor("0-mvp")
-        calls = fake_agent(again, work(repo, "a.txt", "ok"), work(repo, "b.txt", "ok"))
-        run_phase(again, repo)
-        assert [c[0] for c in calls] == [0, 1]
+        assert_runs(again, repo)
 
     def test_not_asked_when_record_is_off(self, runner, repo, earlier, capsys):
         assert_runs(runner, repo)
@@ -1573,7 +1571,7 @@ class TestAttempts:
                 data = json.loads(index.read_text())
                 step = next(s for s in data["steps"] if s["status"] == "pending")
                 pathlib.Path("ab"[step["step"]] + ".txt").write_text(content)
-                step.update(status="completed", summary="x")
+                step.update(status="completed", summary="x", deviation="없음")
                 index.write_text(json.dumps(data))
                 print("done")
             """))
@@ -1635,3 +1633,145 @@ class TestAttempts:
         cli("bad", "ok", "ok")
         run_phase(runner, repo)
         assert set(self.output(repo)) == {"step", "name", "exitCode", "stdout", "stderr", "ac"}
+
+
+class TestDeviation:
+    """기록을 켜면 step은 계획과 달라진 점을 적어야 완료로 확정된다. 없으면 `없음`이라고 적는다."""
+
+    CHANGED = "SQLite 대신 파일을 썼다. 배포 환경에 쓰기 권한이 없었다."
+
+    @staticmethod
+    def kept(repo, num=0):
+        return json.loads((repo / "phases" / "0-mvp" / f"step{num}-output.json").read_text()).get("deviations")
+
+    def ok(self, repo, num, deviation="없음"):
+        return work(repo, ["a.txt", "b.txt"][num], "ok", deviation=deviation)
+
+    def test_prompt_asks_without_telling_where_the_record_is(self, runner, repo, record):
+        record(decision())
+        calls = fake_agent(runner, self.ok(repo, 0), self.ok(repo, 1))
+        run_phase(runner, repo)
+        assert all('"deviation"' in prompt and '"없음"' in prompt for _, prompt in calls)
+        assert not any(str(record.path) in prompt or "기록 파일" in prompt for _, prompt in calls)
+
+    @pytest.mark.parametrize("fields", [{}, {"deviation": ""}, {"deviation": " \n"}, {"deviation": None}, {"deviation": "-"}, {"deviation": []}])
+    def test_missing_or_blank_is_not_confirmed(self, runner, repo, record, fields):
+        record(decision())
+        calls = fake_agent(runner, work(repo, "a.txt", "ok", **fields), self.ok(repo, 0), self.ok(repo, 1))
+        run_phase(runner, repo)
+        assert [c[0] for c in calls] == [0, 0, 1]
+        assert "이전 시도 실패" in calls[1][1] and "deviation이 없거나 비어" in calls[1][1]
+
+    def test_missing_every_time_fails_the_step(self, runner, repo, record):
+        record(decision())
+        fake_agent(runner, *[work(repo, "a.txt", "ok")] * 3)
+        with pytest.raises(SystemExit) as e:
+            run_phase(runner, repo)
+        assert e.value.code == 1
+        s0 = read_index(repo)["steps"][0]
+        assert s0["status"] == "error" and "deviation" in s0["error_message"] and "completed_at" not in s0
+        assert log(repo) == ["docs", "init"]
+
+    def test_missing_field_and_failed_ac_are_reported_together(self, runner, repo, record):
+        record(decision())
+        calls = fake_agent(runner, work(repo, "a.txt", "bad"), self.ok(repo, 0), self.ok(repo, 1))
+        run_phase(runner, repo)
+        assert "deviation이 없거나 비어" in calls[1][1] and "AC 실패 (exit 1)" in calls[1][1]
+
+    def test_content_is_kept_out_of_the_committed_index_and_shown(self, runner, repo, record, capsys):
+        record(decision())
+        fake_agent(runner, self.ok(repo, 0, self.CHANGED), self.ok(repo, 1))
+        run_phase(runner, repo)
+        assert self.kept(repo, 0) == [self.CHANGED] and self.kept(repo, 1) == ["없음"]
+        assert "deviation" not in git(repo, "log", "-p", "--format=", "--", "phases/0-mvp/index.json")
+        assert "deviation" not in (repo / "phases" / "0-mvp" / "index.json").read_text()
+        out = capsys.readouterr().out
+        assert out.index("기록할 것") < out.index(f"Step 0 (first): {self.CHANGED}")
+        assert "Step 1 (second): " not in out
+
+    def test_nothing_changed_shows_no_list(self, runner, repo, record, capsys):
+        record(decision())
+        fake_agent(runner, self.ok(repo, 0, "없음."), self.ok(repo, 1))
+        run_phase(runner, repo)
+        assert "달라진 점" not in capsys.readouterr().out
+
+    def test_resume_confirms_only_with_the_field(self, runner, repo, record):
+        record(decision())
+        (repo / "a.txt").write_text("ok")
+        report(repo, 0, "completed", summary="a.txt 작성", deviation=self.CHANGED)
+        calls = fake_agent(runner, self.ok(repo, 1))
+        run_phase(runner, repo)
+        assert [c[0] for c in calls] == [1]
+        assert self.kept(repo) == [self.CHANGED]
+        assert "deviation" not in (repo / "phases" / "0-mvp" / "index.json").read_text()
+
+    def test_resume_without_the_field_goes_back_to_the_agent(self, runner, repo, record):
+        record(decision())
+        (repo / "a.txt").write_text("ok")
+        report(repo, 0, "completed", summary="a.txt 작성")
+        calls = fake_agent(runner, self.ok(repo, 0), self.ok(repo, 1))
+        run_phase(runner, repo)
+        assert [c[0] for c in calls] == [0, 1]
+        assert "deviation이 없거나 비어" in calls[0][1]
+
+    def test_interrupt_during_gate_keeps_the_field_for_resume(self, runner, repo, record):
+        record(decision())
+        fake_agent(runner, self.ok(repo, 0, self.CHANGED))
+        with patch.object(runner, "_run_ac", side_effect=KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt):
+                run_phase(runner, repo)
+        with patch.object(ex, "ROOT", repo):
+            again = ex.StepExecutor("0-mvp")
+        calls = fake_agent(again, self.ok(repo, 1))
+        run_phase(again, repo)
+        assert [c[0] for c in calls] == [1]
+        assert self.kept(repo) == [self.CHANGED]
+
+    def test_field_left_from_before_does_not_count_for_a_new_report(self, runner, repo, record):
+        """사용자가 확정 전의 step을 pending으로 되돌리면 옛 deviation이 index.json에 남아 있다."""
+        record(decision())
+        report(repo, 0, "pending", deviation="없음")
+        calls = fake_agent(runner, work(repo, "a.txt", "ok"), self.ok(repo, 0), self.ok(repo, 1))
+        run_phase(runner, repo)
+        assert [c[0] for c in calls] == [0, 0, 1]
+
+    def test_failed_attempts_report_is_carried_and_shown(self, runner, repo, record, capsys):
+        """다음 시도는 새 세션이라 앞 시도가 왜 다르게 만들었는지 모른다. 사이에 빈 보고가 있어도 이어진다."""
+        record(decision())
+        calls = fake_agent(
+            runner, work(repo, "a.txt", "bad", deviation=self.CHANGED), work(repo, "a.txt", "ok"),
+            self.ok(repo, 0), self.ok(repo, 1),
+        )
+        run_phase(runner, repo)
+        assert self.CHANGED in calls[1][1] and self.CHANGED in calls[2][1]
+        assert self.CHANGED not in calls[3][1]
+        assert self.kept(repo) == [self.CHANGED, "없음"]
+        assert f"Step 0 (first), 앞선 시도: {self.CHANGED}" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("status, code, times", [("error", 1, 3), ("blocked", 2, 1)])
+    def test_shown_when_stopped(self, runner, repo, record, capsys, status, code, times):
+        record(decision())
+        fake_agent(runner, *[lambda step: report(repo, 0, status, deviation=self.CHANGED)] * times)
+        with pytest.raises(SystemExit) as e:
+            run_phase(runner, repo)
+        assert e.value.code == code
+        assert self.CHANGED in capsys.readouterr().out
+        assert "deviation" not in (repo / "phases" / "0-mvp" / "index.json").read_text()
+
+    def test_survives_the_next_invocation(self, runner, repo, record):
+        """_invoke_claude가 출력 파일을 새로 써도 남는다."""
+        record(decision())
+        runner._record = record.path
+        runner._keep_attempt({"step": 0, "deviation": self.CHANGED}, "AC 실패")
+        with patch.object(ex.subprocess, "run", return_value=MagicMock(returncode=0, stdout="{}", stderr="")):
+            runner._invoke_claude({"step": 0, "name": "first"}, "")
+        assert self.kept(repo) == [self.CHANGED]
+
+    def test_off_means_no_prompt_no_check_no_trace(self, runner, repo, capsys):
+        calls = fake_agent(runner, work(repo, "a.txt", "ok"), self.ok(repo, 1, self.CHANGED))
+        run_phase(runner, repo)
+        assert [c[0] for c in calls] == [0, 1]
+        assert not any("deviation" in prompt for _, prompt in calls)
+        assert self.kept(repo, 0) is None and self.kept(repo, 1) is None
+        assert "deviation" not in (repo / "phases" / "0-mvp" / "index.json").read_text()
+        assert "달라진 점" not in capsys.readouterr().out

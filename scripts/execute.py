@@ -369,7 +369,32 @@ class StepExecutor:
         print(f"    - 9절 AI를 쓴 일")
         print(f"    - 14절 결과")
         print(f"    - 15절 배운 점")
+        deviations = self._deviation_lines()
+        if deviations:
+            print(f"    - 계획과 달라진 점. step의 AI가 적은 판단이며 사용자가 정한 것이 아니다")
+            for line in deviations:
+                print(f"        {line}")
         print(f"  다시 실행하기 전에 적는다. 파일과 대화에 없는 것만 사용자에게 묻고, 이유를 지어내지 않는다.")
+
+    def _deviation_lines(self) -> list:
+        """`없음`이 아닌 달라진 점을 step별로 모은다. 확정된 step의 마지막 보고가 아니면 앞선 시도라고 적는다."""
+        lines = []
+        for s in self._read_json(self._index_file)["steps"]:
+            reports = self._read_output(s["step"]).get("deviations", [])
+            for i, text in enumerate(reports, 1):
+                if text.strip(" .") != "없음":
+                    final = self._confirmed(s) and i == len(reports)
+                    label = f"Step {s['step']} ({s['name']})" + ("" if final else ", 앞선 시도")
+                    lines.append(f"{label}: {' '.join(text.split())}")
+        return list(dict.fromkeys(lines))
+
+    def _earlier_deviations(self, step_num: int) -> str:
+        """앞선 시도가 적은 달라진 점을 다음 시도의 프롬프트에 넘긴다. 새 세션은 그 이유를 모른다."""
+        reports = self._read_output(step_num).get("deviations", []) if self._record else []
+        changed = [f"- {text}" for text in reports if text.strip(" .") != "없음"]
+        if not changed:
+            return ""
+        return "\n\n이전 시도가 적은 달라진 점이다. 지금 코드에도 해당하면 이번 deviation에 합쳐 적어라.\n" + "\n".join(changed)
 
     # --- guardrails & context ---
 
@@ -405,6 +430,13 @@ class StepExecutor:
                 f"`git status`와 `git diff`로 확인하고 이어서 고쳐라.\n\n"
                 f"{prev_error}\n\n---\n\n"
             )
+        deviation_rule = ""
+        if self._record:
+            deviation_rule = (
+                f"   - completed로 보고할 때는 \"deviation\" 필드도 적는다: 이 step의 지시나 docs와 다르게 만든 점, "
+                f"구현하다 발견한 것, 그렇게 한 이유. 다른 것이 없으면 \"없음\"이라고 적는다. "
+                f"비어 있으면 실행기가 완료로 확정하지 않는다.\n"
+            )
         return (
             f"당신은 {self._project} 프로젝트의 개발자입니다. 아래 step을 수행하세요.\n\n"
             f"{guardrails}\n\n---\n\n"
@@ -419,6 +451,7 @@ class StepExecutor:
             f"5. /phases/{self._phase_dir_name}/index.json의 해당 step status를 업데이트하라:\n"
             f"   - AC 통과 → \"completed\" + \"summary\" 필드에 이 step의 산출물을 한 줄로 요약. "
             f"completed를 기록하면 실행기가 AC로 다시 검증한다.\n"
+            f"{deviation_rule}"
             f"   - AC를 통과시키지 못함 → \"error\" + \"error_message\"에 구체적인 원인 기록\n"
             f"   - 사용자 개입이 필요한 경우 (API 키, 인증, 수동 설정 등) → \"blocked\" + \"blocked_reason\" 기록 후 즉시 중단\n"
             f"6. 커밋하지 마라. 실행기가 검증한 뒤 커밋한다.\n"
@@ -436,7 +469,7 @@ class StepExecutor:
             print(f"  ERROR: {step_file} not found")
             sys.exit(1)
 
-        attempts = self._read_output(step_num).get("attempts")
+        kept = {k: v for k, v in self._read_output(step_num).items() if k in ("attempts", "deviations")}
         prompt = preamble + step_file.read_text()
         result = subprocess.run(
             ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "json", prompt],
@@ -453,8 +486,7 @@ class StepExecutor:
             "exitCode": result.returncode,
             "stdout": result.stdout, "stderr": result.stderr,
         }
-        if attempts:
-            output["attempts"] = attempts
+        output.update(kept)
         out_path = self._phase_dir / f"step{step_num}-output.json"
         with open(out_path, "w") as f:
             json.dump(output, f, indent=2, ensure_ascii=False)
@@ -467,13 +499,26 @@ class StepExecutor:
         except (OSError, ValueError):
             return {"step": step_num}
 
-    def _keep_attempt(self, step_num: int, err_msg: str):
-        """기록을 켰으면 실패한 시도의 메시지를 stepN-output.json의 attempts에 쌓는다."""
+    def _keep_attempt(self, step: dict, err_msg: Optional[str] = None):
+        """기록을 켰으면 시도의 실패 메시지와 달라진 점을 stepN-output.json에 쌓는다.
+        달라진 점은 index.json에서 뺀다. index.json은 커밋되고 stepN-output.json은 커밋되지 않는다."""
         if not self._record:
             return
-        output = self._read_output(step_num)
-        output.setdefault("attempts", []).append(err_msg)
-        self._write_json(self._phase_dir / f"step{step_num}-output.json", output)
+        deviation = self._deviation(step)
+        step.pop("deviation", None)
+        if not err_msg and not deviation:
+            return
+        output = self._read_output(step["step"])
+        for key, text in (("attempts", err_msg), ("deviations", deviation)):
+            if text:
+                output.setdefault(key, []).append(text)
+        self._write_json(self._phase_dir / f"step{step['step']}-output.json", output)
+
+    @staticmethod
+    def _deviation(step: dict) -> str:
+        """에이전트가 보고한 달라진 점. 글자가 없으면 빈 문자열이다."""
+        text = str(step.get("deviation") or "").strip()
+        return text if re.search(r"\w", text) else ""
 
     # --- AC 계약 ---
 
@@ -619,6 +664,17 @@ class StepExecutor:
             reason = f"exit {result['exitCode']}"
         return f"AC 실패 ({reason})\n\n{result['output'][-3000:]}"
 
+    def _verify(self, step: dict) -> Optional[str]:
+        """completed 보고를 검증한다. 확정해도 되면 None, 아니면 재시도용 메시지."""
+        missing = None
+        if self._record and not self._deviation(step):
+            missing = (
+                "완료 보고의 deviation이 없거나 비어 있다\n\n"
+                "index.json의 이 step에 계획과 달라진 점, 발견한 것, 그렇게 한 이유를 적어라. "
+                "다른 것이 없으면 \"없음\"이라고 적어라."
+            )
+        return "\n\n".join(filter(None, (missing, self._gate(step["step"])))) or None
+
     # --- 헤더 & 검증 ---
 
     def _check_tools(self):
@@ -676,14 +732,15 @@ class StepExecutor:
         except (OSError, ValueError, KeyError, TypeError):
             written = {}
         target = self._find_step(snapshot, step_num)
-        for key in self.AGENT_FIELDS:
+        for key in self.AGENT_FIELDS + (("deviation",) if self._record else ()):
             if key in written:
                 target[key] = written[key]
         self._write_json(self._index_file, snapshot)
         return snapshot
 
     def _confirm_step(self, index: dict, step: dict):
-        """AC 게이트를 통과한 step만 확정한다. completed_at은 실행기만 기록한다."""
+        """검증을 통과한 step만 확정한다. completed_at은 실행기만 기록한다."""
+        self._keep_attempt(step)
         step["completed_at"] = self._stamp()
         self._write_json(self._index_file, index)
         self._commit_step(step["step"], step["name"])
@@ -696,6 +753,8 @@ class StepExecutor:
         for attempt in range(1, self.MAX_RETRIES + 1):
             snapshot = self._read_json(self._index_file)
             step_context = self._build_step_context(snapshot)
+            if prev_error:
+                prev_error += self._earlier_deviations(step_num)
             preamble = self._build_preamble(guardrails, step_context, prev_error)
 
             tag = f"Step {step_num}/{self._total - 1} ({done} done): {step_name}"
@@ -719,12 +778,13 @@ class StepExecutor:
                 err_msg = self._check_protected()
             if err_msg is None:
                 if s["status"] == "completed":
-                    err_msg = self._gate(step_num)
+                    err_msg = self._verify(s)
                     if err_msg is None:
                         self._confirm_step(index, s)
                         print(f"  ✓ Step {step_num}: {step_name} [{elapsed}s]")
                         return True
                 elif s["status"] == "blocked":
+                    self._keep_attempt(s)
                     s["blocked_at"] = self._stamp()
                     self._write_json(self._index_file, index)
                     print(f"  ⏸ Step {step_num}: {step_name} blocked [{elapsed}s]")
@@ -734,7 +794,7 @@ class StepExecutor:
                 else:
                     err_msg = str(s.get("error_message") or "Step did not update status")
 
-            self._keep_attempt(step_num, err_msg)
+            self._keep_attempt(s, err_msg)
             s.pop("summary", None)
             if attempt < self.MAX_RETRIES:
                 s["status"] = "pending"
@@ -770,17 +830,19 @@ class StepExecutor:
             # 사용자가 pending으로 되돌리며 남겨 둔 지난 실행의 실패 내용을 첫 시도에 넘긴다
             prev_error = step.pop("error_message", None)
             if step["status"] == "completed":
-                # 완료 보고 뒤 확정 전에 중단된 step: 에이전트 없이 게이트만 다시 돌린다
-                prev_error = self._gate(step["step"])
+                # 완료 보고 뒤 확정 전에 중단된 step: 에이전트 없이 검증만 다시 한다
+                prev_error = self._verify(step)
                 if prev_error is None:
                     self._confirm_step(index, step)
                     print(f"  ✓ Step {step['step']}: {step['name']} (재개 후 AC 통과)")
                     continue
-                self._keep_attempt(step["step"], prev_error)
+                self._keep_attempt(step, prev_error)
                 step["status"] = "pending"
                 step.pop("summary", None)
-                print(f"  ↻ Step {step['step']}: 재개 후 AC 실패 — 에이전트로 이어 갑니다")
+                reason = "AC 실패" if "AC 실패" in prev_error else "deviation 없음"
+                print(f"  ↻ Step {step['step']}: 재개 후 {reason} — 에이전트로 이어 갑니다")
 
+            self._keep_attempt(step)  # pending으로 되돌린 step에 남은 달라진 점은 새 보고가 아니다
             step.setdefault("started_at", self._stamp())
             self._write_json(self._index_file, index)
             self._execute_single_step(step, guardrails, prev_error)
