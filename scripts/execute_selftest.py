@@ -9,6 +9,7 @@ execute.py 리팩터링 안전망 테스트.
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -1187,13 +1188,20 @@ def decision(adr="ADR-001", big="예", **answers):
     )
 
 
+def results(*lines):
+    """기록 5-4절. 줄 하나가 달라진 점 하나의 처리 결과다."""
+    return "### 5-4. 계획과 달라진 점의 처리\n\n" + "".join(f"- {line}\n" for line in lines) + "\n"
+
+
 def adr_doc(*headings):
     return "# ADR\n\n" + "".join(f"## {h}\n\n### 결정 (required)\n\n내용\n\n" for h in headings)
 
 
 @pytest.fixture
-def record(repo, tmp_path):
-    """기록을 켠 저장소. 쓰기 함수를 돌려주고, 부르면 저장소 밖 기록 파일과 docs/ADR.md를 만든다."""
+def record(repo, tmp_path, monkeypatch):
+    """기록을 켠 저장소. 쓰기 함수를 돌려주고, 부르면 저장소 밖 기록 파일과 docs/ADR.md를 만든다.
+    검토하는 AI는 따로 정하지 않으면 아무것도 찾지 못한다."""
+    monkeypatch.setattr(ex.StepExecutor, "_ask_reviewer", lambda self, prompt: "[]", raising=False)
     path = tmp_path / "records" / "rec.md"
     path.parent.mkdir()
     git(repo, "config", "harness.record", str(path))
@@ -1229,6 +1237,27 @@ def assert_runs(runner, repo):
     run_phase(runner, repo)
     assert [c[0] for c in calls] == [0, 1]
     assert "completed_at" in read_index(repo)
+
+
+def fake_reviewer(runner, *answers):
+    """부를 때마다 answers의 다음 값을 답하는 검토 AI. 예외면 일으키고, 함수면 불러서 답을 받는다. 받은 프롬프트를 돌려준다."""
+    prompts = []
+
+    def ask(prompt):
+        prompts.append(prompt)
+        answer = answers[len(prompts) - 1]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer() if callable(answer) else answer
+
+    runner._ask_reviewer = ask
+    return prompts
+
+
+def stops(runner, repo, code):
+    with pytest.raises(SystemExit) as e:
+        run_phase(runner, repo)
+    assert e.value.code == code
 
 
 def resume(repo):
@@ -1779,7 +1808,7 @@ class TestDeviation:
     def test_content_is_kept_out_of_the_committed_index_and_shown(self, runner, repo, record, capsys):
         record(decision())
         fake_agent(runner, self.ok(repo, 0, self.CHANGED), self.ok(repo, 1))
-        run_phase(runner, repo)
+        stops(runner, repo, 3)
         assert self.kept(repo, 0) == [self.CHANGED] and self.kept(repo, 1) == ["없음"]
         assert "deviation" not in git(repo, "log", "-p", "--format=", "--", "phases/0-mvp/index.json")
         assert "deviation" not in (repo / "phases" / "0-mvp" / "index.json").read_text()
@@ -1798,7 +1827,7 @@ class TestDeviation:
         (repo / "a.txt").write_text("ok")
         report(repo, 0, "completed", summary="a.txt 작성", deviation=self.CHANGED)
         calls = fake_agent(runner, self.ok(repo, 1))
-        run_phase(runner, repo)
+        stops(runner, repo, 3)
         assert [c[0] for c in calls] == [1]
         assert self.kept(repo) == [self.CHANGED]
         assert "deviation" not in (repo / "phases" / "0-mvp" / "index.json").read_text()
@@ -1821,7 +1850,7 @@ class TestDeviation:
         with patch.object(ex, "ROOT", repo):
             again = ex.StepExecutor("0-mvp")
         calls = fake_agent(again, self.ok(repo, 1))
-        run_phase(again, repo)
+        stops(again, repo, 3)
         assert [c[0] for c in calls] == [1]
         assert self.kept(repo) == [self.CHANGED]
 
@@ -1895,3 +1924,387 @@ class TestDeviation:
         assert self.kept(repo, 0) is None and self.kept(repo, 1) is None
         assert "deviation" not in (repo / "phases" / "0-mvp" / "index.json").read_text()
         assert "달라진 점" not in capsys.readouterr().out
+
+
+def done(repo, num, deviation="없음"):
+    """step을 제대로 끝내는 에이전트 동작."""
+    return work(repo, ["a.txt", "b.txt"][num], "ok", deviation=deviation)
+
+
+def output_of(repo, num=0):
+    return json.loads((repo / "phases" / "0-mvp" / f"step{num}-output.json").read_text())
+
+
+def found(*items):
+    return json.dumps([{"what": what, "why": why} for what, why in items], ensure_ascii=False)
+
+
+class TestReview:
+    """기록을 켜면 step마다 구현한 AI와 다른 AI가 지시·docs와 실제 변경을 대조한다."""
+
+    def test_reviewer_gets_instructions_docs_report_and_the_real_diff(self, runner, repo, record):
+        record(decision())
+        (repo / "old.txt").write_text("old line\n")
+        git(repo, "add", "old.txt")
+        git(repo, "commit", "-qm", "old")
+
+        def act(step):
+            (repo / "old.txt").write_text("new line\n")
+            done(repo, 0, "로그를 뺐다. 지시와 겹쳤다.")(step)
+
+        fake_agent(runner, act, done(repo, 1))
+        prompts = fake_reviewer(runner, "[]", "[]")
+        stops(runner, repo, 3)
+        assert len(prompts) == 2
+        first = prompts[0]
+        assert "first 작업" in first and "# Rules" in first and "ADR-001: 저장소" in first
+        assert "로그를 뺐다. 지시와 겹쳤다." in first
+        assert "-old line" in first and "+new line" in first and "b/a.txt" in first
+        assert "index.json" not in first.split("## 실제 변경")[1]
+        assert not any(str(record.path) in p or "기록 파일" in p for p in prompts)
+        assert "a.txt" not in prompts[1].split("## 실제 변경")[1]
+
+    def test_unreported_change_is_kept_apart_and_does_not_redo_the_step(self, runner, repo, record):
+        record(decision())
+        calls = fake_agent(runner, done(repo, 0), done(repo, 1))
+        fake_reviewer(runner, "찾은 것이다.\n```json\n" + found(("SQLite 대신 파일을 썼다", "주석에 권한 문제라고 적음"), ("로그를 뺐다", "")) + "\n```", "[]")
+        stops(runner, repo, 3)
+        assert [c[0] for c in calls] == [0, 1]
+        changes = ["검토에서 발견: SQLite 대신 파일을 썼다 — 이유: 주석에 권한 문제라고 적음", "검토에서 발견: 로그를 뺐다 — 이유: 모름"]
+        assert output_of(repo)["deviations"] == ["없음", *changes]
+        assert list(output_of(repo)["numbered"].values()) == changes
+        assert "SQLite 대신" not in git(repo, "log", "-p", "--format=")
+
+    BAD = [
+        subprocess.TimeoutExpired("claude", 600), OSError("no claude"), ValueError("exit 1 Network error"),
+        "", "달라진 점이 없습니다", "{}", "[1]", '[{"why": "x"}]', '[{"what": " "}]', '[{"what": 1}]', "null",
+    ]
+
+    @pytest.mark.parametrize("bad", BAD)
+    def test_failed_review_is_tried_again(self, runner, repo, record, bad):
+        record(decision())
+        fake_agent(runner, done(repo, 0), done(repo, 1))
+        prompts = fake_reviewer(runner, bad, "[]", "[]")
+        run_phase(runner, repo)
+        assert len(prompts) == 3
+        assert output_of(repo)["deviations"] == ["없음"]
+
+    @pytest.mark.parametrize("bad", BAD)
+    def test_review_that_keeps_failing_leaves_an_item(self, runner, repo, record, capsys, bad):
+        record(decision())
+        calls = fake_agent(runner, done(repo, 0), done(repo, 1))
+        prompts = fake_reviewer(runner, bad, bad, "[]")
+        stops(runner, repo, 3)
+        assert [c[0] for c in calls] == [0, 1] and len(prompts) == 3
+        item, = output_of(repo)["numbered"].values()
+        assert item.startswith("검토하지 못함")
+        assert item in capsys.readouterr().out
+
+    def test_changes_made_by_the_reviewer_are_undone(self, runner, repo, record, capsys):
+        record(decision())
+        (repo / "keep.txt").write_text("keep\n")
+        git(repo, "add", "keep.txt")
+        git(repo, "commit", "-qm", "keep")
+
+        def meddle():
+            (repo / "a.txt").write_text("ok by reviewer")
+            (repo / "new.txt").write_text("x")
+            (repo / "keep.txt").unlink()
+            (repo / "docs" / "ADR.md").write_text("# ADR\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "by reviewer")
+            return "[]"
+
+        fake_agent(runner, done(repo, 0), done(repo, 1))
+        prompts = fake_reviewer(runner, meddle, "[]", "[]")
+        run_phase(runner, repo)
+        assert len(prompts) == 3
+        assert (repo / "a.txt").read_text() == "ok" and (repo / "keep.txt").read_text() == "keep\n"
+        assert not (repo / "new.txt").exists() and "ADR-001" in (repo / "docs" / "ADR.md").read_text()
+        assert "by reviewer" not in log(repo)
+        assert git(repo, "status", "--porcelain") == ""
+        before, after = re.search(r"git diff (\w+) (\w+)", capsys.readouterr().out).groups()
+        assert "+ok by reviewer" in git(repo, "diff", before, after)
+
+    def test_failed_ac_is_not_reviewed(self, runner, repo, record):
+        record(decision())
+        fake_agent(runner, work(repo, "a.txt", "bad", deviation="없음"), done(repo, 0), done(repo, 1))
+        prompts = fake_reviewer(runner, "[]", "[]")
+        run_phase(runner, repo)
+        assert len(prompts) == 2
+
+    def test_not_called_when_record_is_off(self, runner, repo):
+        fake_agent(runner, work(repo, "a.txt", "ok"), work(repo, "b.txt", "ok"))
+        prompts = fake_reviewer(runner)
+        run_phase(runner, repo)
+        assert prompts == []
+
+    def test_interrupted_review_is_done_again_on_resume(self, runner, repo, record):
+        record(decision())
+        fake_agent(runner, done(repo, 0, "로그를 뺐다"))
+        fake_reviewer(runner, KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):
+            run_phase(runner, repo)
+        calls = fake_agent(again := resume(repo), done(repo, 1))
+        prompts = fake_reviewer(again, found(("색을 바꿨다", "모름")), "[]")
+        stops(again, repo, 3)
+        assert [c[0] for c in calls] == [1] and len(prompts) == 2
+        assert list(output_of(repo)["numbered"].values()) == ["로그를 뺐다", "검토에서 발견: 색을 바꿨다 — 이유: 모름"]
+
+    def test_unstaged_state_is_left_as_it_was(self, runner, repo, record):
+        """검토 중에 죽어도 다음 시도의 git diff에 변경이 그대로 보여야 한다. 보고 내용은 git에 남기지 않는다."""
+        record(decision())
+        fake_agent(runner, done(repo, 0, "로그를 뺐다"))
+
+        def check():
+            assert git(repo, "diff", "--cached", "--name-only") == ""
+            assert "?? a.txt" in git(repo, "status", "--porcelain")
+            raise KeyboardInterrupt
+
+        fake_reviewer(runner, check)
+        with pytest.raises(KeyboardInterrupt):
+            run_phase(runner, repo)
+        blobs = subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch"], cwd=repo, capture_output=True).stdout
+        assert b"a.txt" in blobs and "로그를 뺐다".encode() not in blobs
+
+    def test_huge_or_undecodable_diff_is_still_reviewed(self, runner, repo, record):
+        record(decision())
+
+        def act(step):
+            (repo / "big.txt").write_bytes(b"\xb0\xa1 cp949\n" + b"line\n" * ex.StepExecutor.REVIEW_DIFF_LIMIT)
+            (repo / "zz.txt").write_text("last")
+            done(repo, 0)(step)
+
+        fake_agent(runner, act, done(repo, 1))
+        prompts = fake_reviewer(runner, "[]", "[]")
+        run_phase(runner, repo)
+        assert len(prompts[0]) < ex.StepExecutor.REVIEW_DIFF_LIMIT + 10_000
+        assert "zz.txt" in prompts[0] and "잘렸다" in prompts[0]
+
+    def test_reviewer_is_a_new_read_only_claude(self, runner, repo):
+        with patch.object(ex.subprocess, "run", return_value=MagicMock(returncode=0, stdout="[]", stderr="")) as run:
+            assert runner._ask_reviewer("프롬프트") == "[]"
+        cmd, kwargs = run.call_args.args[0], run.call_args.kwargs
+        assert cmd[:2] == ["claude", "-p"] and cmd[cmd.index("--tools") + 1] == "Read,Grep,Glob"
+        assert "--strict-mcp-config" in cmd and "--dangerously-skip-permissions" not in cmd
+        assert kwargs["input"] == "프롬프트" and kwargs["cwd"] == str(repo) and kwargs["timeout"]
+
+    def test_reviewer_crash_is_a_failure(self, runner):
+        with patch.object(ex.subprocess, "run", return_value=MagicMock(returncode=1, stdout="[]", stderr="Network error")):
+            with pytest.raises(ValueError, match="exit 1.*Network error"):
+                runner._ask_reviewer("프롬프트")
+
+
+class TestChangeNumbers:
+    """확정된 step의 달라진 점마다 번호를 붙이고, 5-4절에 처리 결과가 없으면 다음 실행을 막는다."""
+
+    CONFIRMED = "(사용자 확인, 2026-01-03)"
+
+    @pytest.fixture
+    def changed(self, runner, repo, record):
+        """step 0이 달라진 점 두 개로 확정되고 step 1에서 멈춘 계획. 기록을 다시 쓰고 실행기를 돌려준다."""
+        record(decision())
+        fake_agent(runner, done(repo, 0, "파일로 저장했다. 권한이 없었다.\n- 로그를 뺐다. 겹쳤다."), lambda step: report(repo, 1, "blocked"))
+        stops(runner, repo, 2)
+        report(repo, 1, "pending")
+
+        def rewrite(*entries, **kwargs):
+            record(*entries, **kwargs)
+            return resume(repo)
+        return rewrite
+
+    def test_each_change_gets_a_number_without_its_content_in_git(self, changed, repo):
+        assert output_of(repo)["numbered"] == {
+            "0-mvp step 0-1": "파일로 저장했다. 권한이 없었다.", "0-mvp step 0-2": "로그를 뺐다. 겹쳤다.",
+        }
+        assert read_index(repo)["steps"][0]["changes"] == 2
+        assert "파일로 저장했다" not in git(repo, "log", "-p", "--format=")
+
+    def test_every_missing_number_is_shown_with_its_content(self, changed, repo, capsys):
+        runner = changed(decision())
+        calls = fake_agent(runner)
+        stops(runner, repo, 1)
+        out = capsys.readouterr().out
+        assert calls == []
+        assert "0-mvp step 0-1" in out and "파일로 저장했다. 권한이 없었다." in out
+        assert "0-mvp step 0-2" in out and "로그를 뺐다. 겹쳤다." in out
+
+    def test_handled_numbers_run(self, changed, repo, capsys):
+        runner = changed(
+            decision(), decision("ADR-002"), results("0-mvp step 0-1: ADR-002", f"0-mvp step 0-2: 로그를 뺐다. 겹쳐서 (AI 판단, 0-mvp step 0) {self.CONFIRMED}"),
+            adrs=("ADR-001: 저장소", "ADR-002: 파일 저장"),
+        )
+        capsys.readouterr()
+        calls = fake_agent(runner, done(repo, 1))
+        run_phase(runner, repo)
+        assert [c[0] for c in calls] == [1]
+        assert "로그를 뺐다" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("result", [
+        "", "[확인 필요: 사용자에게]", f"[확인 필요] {CONFIRMED}", CONFIRMED, "로그를 뺐다", "로그를 뺐다 (AI 판단, 0-mvp step 0)",
+        "ADR-009", "ADR-001", "ADR-001 대신 파일을 썼다", "ADR-002와 다르게 만들었다",
+    ])
+    def test_result_that_does_not_count(self, changed, repo, capsys, result):
+        """ADR-001은 기록을 켜기 전의 ADR이라 이 변경 때문에 새로 만든 것이 아니다."""
+        runner = changed(
+            "- 기록을 켜기 전 마지막 ADR: ADR-001\n\n", decision("ADR-002"),
+            results(f"0-mvp step 0-1: 파일로 저장했다 {self.CONFIRMED}", f"0-mvp step 0-2: {result}"),
+            adrs=("ADR-001: 저장소", "ADR-002: 파일 저장"),
+        )
+        capsys.readouterr()
+        fake_agent(runner)
+        stops(runner, repo, 1)
+        out = capsys.readouterr().out
+        assert "0-mvp step 0-2" in out and "0-mvp step 0-1" not in out
+
+    def test_adr_named_as_result_needs_its_own_answers(self, changed, repo, capsys):
+        runner = changed(
+            decision(), decision("ADR-002", lost=""), results("0-mvp step 0-1: ADR-002", "0-mvp step 0-2: ADR-002"),
+            adrs=("ADR-001: 저장소", "ADR-002: 파일 저장"),
+        )
+        fake_agent(runner)
+        stops(runner, repo, 1)
+        assert "ADR-002 '이 선택으로 잃은 것'" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("entry", [
+        results(f"0-mvp step 0-10: 뺐다 {CONFIRMED}", f"1-mvp step 0-1: 뺐다 {CONFIRMED}"),
+        f"### 6-1. 다른 절\n\n- 0-mvp step 0-1: 뺐다 {CONFIRMED}\n- 0-mvp step 0-2: 뺐다 {CONFIRMED}\n\n",
+    ])
+    def test_other_number_or_place_does_not_count(self, changed, repo, entry):
+        runner = changed(decision(), entry)
+        fake_agent(runner)
+        stops(runner, repo, 1)
+
+    def test_lost_output_file_does_not_drop_the_numbers(self, changed, repo, capsys):
+        (repo / "phases" / "0-mvp" / "step0-output.json").unlink()
+        runner = changed(decision())
+        fake_agent(runner)
+        stops(runner, repo, 1)
+        out = capsys.readouterr().out
+        assert "0-mvp step 0-1" in out and "0-mvp step 0-2" in out
+
+    def test_rerun_of_the_step_does_not_reuse_numbers(self, changed, repo):
+        ok = results(f"0-mvp step 0-1: 저장 {self.CONFIRMED}", f"0-mvp step 0-2: 로그 {self.CONFIRMED}")
+        report(repo, 0, "pending")
+        runner = changed(decision(), ok)
+        fake_agent(runner, done(repo, 0, "색을 바꿨다"), done(repo, 1))
+        stops(runner, repo, 3)
+        assert output_of(repo)["numbered"]["0-mvp step 0-3"] == "색을 바꿨다"
+        assert len(output_of(repo)["numbered"]) == 3
+
+    def test_confirmed_changes_are_not_handed_over_as_a_failed_attempt(self, changed, repo):
+        """다시 실행한 step이 이미 번호가 붙은 것을 또 보고하면 같은 내용에 번호가 둘 생긴다."""
+        ok = results(f"0-mvp step 0-1: 저장 {self.CONFIRMED}", f"0-mvp step 0-2: 로그 {self.CONFIRMED}")
+        report(repo, 0, "pending")
+        runner = changed(decision(), ok)
+        calls = fake_agent(runner, work(repo, "a.txt", "bad", deviation="색을 바꿨다"), done(repo, 0), done(repo, 1))
+        prompts = fake_reviewer(runner, "[]", "[]")
+        run_phase(runner, repo)
+        assert "색을 바꿨다" in calls[1][1] and "로그를 뺐다" not in calls[1][1]
+        reported, earlier = prompts[0].split("## 이미 보고된 점")[1].split("## 실제 변경")[0].split("## 실패한 앞선 시도")
+        assert "로그를 뺐다" in reported and "색을 바꿨다" in earlier
+
+    def test_numbers_of_another_plan_block_too(self, changed, repo, capsys):
+        d = repo / "phases" / "1-next"
+        d.mkdir()
+        (d / "index.json").write_text(json.dumps({"phase": "next", "steps": [{"step": 0, "name": "x", "status": "pending"}]}))
+        (d / "step0.md").write_text(ac_step(0, "x", "true"))
+        changed(decision(), next_plan("1-next"))
+        with patch.object(ex, "ROOT", repo):
+            runner = ex.StepExecutor("1-next")
+        git(repo, "checkout", "-q", "-b", "feat-next")
+        capsys.readouterr()
+        fake_agent(runner)
+        stops(runner, repo, 1)
+        assert "0-mvp step 0-1" in capsys.readouterr().out
+
+    def test_crash_between_the_two_writes_does_not_number_twice(self, runner, repo, record):
+        record(decision())
+        fake_agent(runner, done(repo, 0, "로그를 뺐다"))
+        with patch.object(runner, "_stamp", side_effect=["t", "t", KeyboardInterrupt]):
+            with pytest.raises(KeyboardInterrupt):
+                run_phase(runner, repo)
+        assert output_of(repo)["numbered"] == {"0-mvp step 0-1": "로그를 뺐다"}
+        fake_agent(again := resume(repo), done(repo, 1))
+        stops(again, repo, 3)
+        assert output_of(repo)["numbered"] == {"0-mvp step 0-1": "로그를 뺐다"}
+        assert read_index(repo)["steps"][0]["changes"] == 1
+
+    def test_no_trace_when_nothing_changed(self, runner, repo, record):
+        record(decision())
+        assert_runs(runner, repo)
+        assert "changes" not in (repo / "phases" / "0-mvp" / "index.json").read_text()
+        assert "numbered" not in output_of(repo)
+
+
+class TestFinishGate:
+    """모든 step이 확정돼도 기록이 남았으면 완료로 기록하지도 push하지도 않고 종료 코드 3으로 멈춘다."""
+
+    ENTRY = results("0-mvp step 1-1: ADR-002")
+
+    @pytest.fixture
+    def remote(self, repo, tmp_path):
+        bare = tmp_path / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        git(repo, "remote", "add", "origin", str(bare))
+        return bare
+
+    def halt(self, runner, repo, record):
+        record(decision())
+        (repo / "phases" / "index.json").write_text(json.dumps({"phases": [{"dir": "0-mvp", "status": "pending"}]}))
+        fake_agent(runner, done(repo, 0), done(repo, 1, "파일로 저장했다. 권한이 없었다."))
+        stops(runner, repo, 3)
+
+    def test_stops_before_completion_and_push(self, runner, repo, record, remote, capsys):
+        runner._auto_push = True
+        self.halt(runner, repo, record)
+        out = capsys.readouterr().out
+        assert "구현은 끝났고 기록만 남았습니다" in out and "0-mvp step 1-1" in out
+        assert "completed_at" not in read_index(repo)
+        assert all(s["completed_at"] for s in read_index(repo)["steps"])
+        assert json.loads((repo / "phases" / "index.json").read_text())["phases"][0]["status"] == "pending"
+        assert not any("mark phase completed" in m for m in log(repo))
+        assert git(remote, "branch", "--list") == ""
+
+    def test_filled_record_completes_without_running_steps(self, runner, repo, record, remote):
+        self.halt(runner, repo, record)
+        record.path.write_text(record.path.read_text().replace("### 5-2.", decision("ADR-002") + self.ENTRY + "### 5-2."))
+        (repo / "docs" / "ADR.md").write_text(adr_doc("ADR-001: 저장소", "ADR-002: 파일 저장"))
+        again = resume(repo)
+        again._auto_push = True
+        calls = fake_agent(again)
+        prompts = fake_reviewer(again)
+        run_phase(again, repo)
+        assert calls == [] and prompts == []
+        assert "completed_at" in read_index(repo)
+        assert "ADR-002" in git(repo, "show", "HEAD:docs/ADR.md")
+        assert git(repo, "status", "--porcelain") == ""
+        assert git(remote, "rev-parse", "feat-mvp") == git(repo, "rev-parse", "HEAD")
+
+    def test_rerun_with_gaps_stops_the_same_way(self, runner, repo, record, capsys):
+        self.halt(runner, repo, record)
+        capsys.readouterr()
+        calls = fake_agent(again := resume(repo))
+        stops(again, repo, 3)
+        assert calls == []
+        assert "구현은 끝났고 기록만 남았습니다" in capsys.readouterr().out
+        assert "completed_at" not in read_index(repo)
+
+    def test_rerun_of_a_step_in_a_completed_plan_is_not_completed_until_recorded(self, runner, repo, record):
+        record(decision())
+        assert_runs(runner, repo)
+        report(repo, 1, "pending")
+        fake_agent(again := resume(repo), done(repo, 1, "파일로 저장했다"))
+        stops(again, repo, 3)
+        assert "completed_at" not in read_index(repo)
+
+    def test_answers_removed_during_the_run_are_noticed(self, runner, repo, record, capsys):
+        record(decision())
+
+        def act(step):
+            record.path.write_text(record.path.read_text().replace("30분", ""))
+            done(repo, 1)(step)
+
+        fake_agent(runner, done(repo, 0), act)
+        stops(runner, repo, 3)
+        assert "4절 '값'" in capsys.readouterr().out
