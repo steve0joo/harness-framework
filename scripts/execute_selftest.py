@@ -11,6 +11,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -123,23 +125,23 @@ class TestStamp:
 # ---------------------------------------------------------------------------
 
 class TestJsonHelpers:
-    def test_roundtrip(self, tmp_path):
+    def test_roundtrip(self, executor, tmp_path):
         data = {"key": "값", "nested": [1, 2, 3]}
         p = tmp_path / "test.json"
-        ex.StepExecutor._write_json(p, data)
+        executor._write_json(p, data)
         loaded = ex.StepExecutor._read_json(p)
         assert loaded == data
 
-    def test_save_ensures_ascii_false(self, tmp_path):
+    def test_save_ensures_ascii_false(self, executor, tmp_path):
         p = tmp_path / "test.json"
-        ex.StepExecutor._write_json(p, {"한글": "테스트"})
+        executor._write_json(p, {"한글": "테스트"})
         raw = p.read_text()
         assert "한글" in raw
         assert "\\u" not in raw
 
-    def test_save_indented(self, tmp_path):
+    def test_save_indented(self, executor, tmp_path):
         p = tmp_path / "test.json"
-        ex.StepExecutor._write_json(p, {"a": 1})
+        executor._write_json(p, {"a": 1})
         raw = p.read_text()
         assert "\n" in raw
 
@@ -1336,8 +1338,9 @@ class TestRecordSetting:
         assert_blocked(runner, repo, capsys, "rec.md")
 
     RULE = "phases/**/step*-output.json"
+    RULES = [RULE, "phases/**/index.json.tmp", "step*-deviation-output.json"]
 
-    @pytest.mark.parametrize("before", [None, "", "*.swp", "*.swp\n"])
+    @pytest.mark.parametrize("before", [None, "", "*.swp", "*.swp\n", RULE])
     def test_outputs_are_excluded_without_a_gitignore_rule(self, runner, repo, record, before):
         """출력 파일에는 실패와 달라진 점의 이유가 쌓인다. .gitignore는 바뀔 수 있어 이 저장소의 info/exclude에도 넣는다."""
         record(decision())
@@ -1349,11 +1352,12 @@ class TestRecordSetting:
         else:
             exclude.write_text(before)
         assert_runs(runner, repo)
-        assert exclude.read_text().splitlines() == [*(before or "").splitlines(), self.RULE]
+        assert exclude.read_text().splitlines() == list(dict.fromkeys([*(before or "").splitlines(), *self.RULES]))
         assert "output.json" not in git(repo, "log", "--all", "--name-only", "--format=")
         assert git(repo, "status", "--porcelain") == ""
+        once = exclude.read_text()
         run_phase(resume(repo), repo)
-        assert exclude.read_text().count(self.RULE) == 1
+        assert exclude.read_text() == once
 
     def test_exclude_is_written_before_any_reason(self, runner, repo, record, capsys):
         """기록 검사나 지난 실행의 실패에서 바로 멈춰도, 그 전에 옮긴 이유가 커밋될 수 있으면 안 된다."""
@@ -1764,7 +1768,8 @@ class TestRecordDecisions:
 
     SOURCE_ONLY = [f"\n  - 출처: {SAID}", f"\n  - 출처: docs/ADR.md {SAID}", f" 출처: {SAID}", f"\n  출처 {SAID}\n", f"\n  1. 출처: {SAID}\n  2. 출처: (docs/ADR.md)",
                    f"\n  - 출처:\n    docs/ADR.md {SAID}", f"\n  - 출처:\n\n    docs/ADR.md\n    둘째 줄 {SAID}\n", f"\n  - 출처:\n    - 회의록\n    - 문서 {SAID}", f"\n\t- 출처:\n\t\tdocs/ADR.md {SAID}",
-                   f"\n  - **출처**: {SAID}", f"\n  - **출처:** 회의록 {SAID}"]
+                   f"\n  - **출처**: {SAID}", f"\n  - **출처:** 회의록 {SAID}",
+                   f"\n  - 출처:\n    - 인터뷰: {SAID}", f"\n  - 출처:\n    - 인터뷰: 직원 {SAID}\n    - 문서:"]
 
     @pytest.mark.parametrize("field, name", [
         ("dropped", "버린 후보"), ("criteria", "판단 기준"), ("lost", "이 선택으로 잃은 것"), ("who", "결정한 사람"),
@@ -1784,6 +1789,7 @@ class TestRecordDecisions:
         (f"\n  - A: 비쌌다 {SAID}\n  - B:\n    - 출처: {SAID}", "B"),
         (f"\n  - A: 비쌌다 {SAID}\n  - B: 출처: docs/ADR.md", "B"),
         (f"\n  - A: 비쌌다 {SAID}\n  - B:\n    - 출처:\n      docs/ADR.md", "B"),
+        (f"\n  - A: 비쌌다 {SAID}\n  - B:\n    - 출처:\n      - 인터뷰: {SAID}", "B"), (f"없음\n  - 출처:\n    - 인터뷰: {SAID}\n  - B:", "B"),
     ])
     def test_second_candidate_with_only_a_source_blocks(self, runner, repo, record, capsys, dropped, name):
         record(decision(dropped=dropped))
@@ -1794,6 +1800,7 @@ class TestRecordDecisions:
         f"출처를 적을 수 없었다 {SAID}", f"없음\n  - 출처: {SAID}",
         f"느렸다\n  - 출처:\n    docs/ADR.md {SAID}", f"\n  - 출처:\n    docs/ADR.md {SAID}\n  - 느렸다", f"\n  - 출처:\n    docs/ADR.md {SAID}\n  느렸다",
         f" 출처: {SAID}\n  - 느렸다", f"느렸다\n  - **출처**: {SAID}",
+        f"없음\n  - 출처:\n    - 인터뷰: {SAID}", f"없음\n  - 출처:\n\t- 인터뷰: {SAID}", f"\n  - A: 느렸다\n    - 출처:\n      - 인터뷰: {SAID}\n  - B: 비쌌다",
     ])
     def test_answer_with_a_source_line_runs(self, runner, repo, record, answer):
         record(decision(dropped=answer, criteria=answer, lost=answer, who=answer))
@@ -2017,6 +2024,74 @@ class TestRecordReminder:
         assert all(s in out for s in self.SECTIONS)
 
 
+# 파일을 비운 직후, 다 쓴 직후, 바꿔 놓은 직후를 세다가 at번째에 스스로 kill -9 하는 실행기.
+# name으로 시작하는 파일만, failure번째로 실패한 AC부터 세고, 그 실패를 처리하면 다음 claude를 부르지 않고 끝난다.
+KILLED_RUN = """
+import json, os, pathlib, signal, sys
+sys.path.insert(0, sys.argv[1])
+import execute as ex
+at, name, failure, count, failures = int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), 0, 0
+
+def tick(path):
+    global count
+    if failures >= failure and os.path.basename(path).startswith(name):
+        count += 1
+        if count == at:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+def write_text(path, text, **kwargs):
+    open(path, "w").close()
+    tick(path)
+    write(path, text, **kwargs)
+    tick(path)
+
+def replace_file(src, dst):
+    replace(src, dst)
+    tick(dst)
+
+def dump_json(data, f, **kwargs):
+    tick(f.name)
+    dump(data, f, **kwargs)
+    f.flush()
+    tick(f.name)
+
+def run_ac(self, ac):
+    global failures
+    result = run(self, ac)
+    failures += result["exitCode"] != 0
+    return result
+
+def invoke(self, step, preamble):
+    if failure and failures >= failure:
+        os._exit(0)
+    return call(self, step, preamble)
+
+write, pathlib.Path.write_text = pathlib.Path.write_text, write_text
+replace, os.replace = os.replace, replace_file
+dump, json.dump = json.dump, dump_json
+run, ex.StepExecutor._run_ac = ex.StepExecutor._run_ac, run_ac
+call, ex.StepExecutor._invoke_claude = ex.StepExecutor._invoke_claude, invoke
+ex.StepExecutor._ask_reviewer = lambda self, prompt: "[]"
+ex.ROOT = pathlib.Path.cwd()
+ex.StepExecutor("0-mvp").run()
+"""
+
+
+def kill_everywhere(repo, name="", failure=0, before=lambda: None):
+    """같은 상태에서 시작해 죽는 시점만 하나씩 뒤로 옮긴다. 죽은 저장소의 사본을 차례로 내놓고, 죽지 않고 끝나면 멈춘다."""
+    for at in range(1, 100):
+        root = repo.with_name(f"killed{at}")
+        shutil.copytree(repo, root)
+        before()
+        r = subprocess.run([sys.executable, "-c", KILLED_RUN, str(Path(ex.__file__).parent), str(at), name, str(failure)],
+                           cwd=root, capture_output=True, text=True)
+        if r.returncode != -signal.SIGKILL:
+            assert "Traceback" not in r.stderr, r.stderr
+            assert at > 1
+            return
+        yield root
+
+
 class TestAttempts:
     """_invoke_claude의 파일 쓰기까지 거치도록 PATH에 가짜 claude를 둔다."""
 
@@ -2089,6 +2164,75 @@ class TestAttempts:
         attempts = output_of(repo)["attempts"]
         assert len(attempts) == 1 and "AC 실패 (exit 1)" in attempts[0]
 
+    @pytest.mark.parametrize("path", ["first", "retry", "resume", "recheck"])
+    def test_ac_failure_survives_a_kill_at_any_moment(self, runner, repo, record, cli, path):
+        """AC 결과를 쓴 뒤 attempts에 쌓기 전에 죽으면, 재개해 통과할 때 결과를 덮어써 실패가 사라진다."""
+        (repo / "phases" / "0-mvp" / "step0.md").write_text(ac_step(0, "first", "cat a.txt; grep -q ok a.txt"))
+        record(decision())
+        contents = {"first": ["고장 1"], "retry": ["고장 0", "고장 1"]}.get(path, [])
+        if path == "resume":
+            report(repo, 0, "completed", summary="a.txt 작성")
+        if path == "recheck":
+            fake_agent(runner, done(repo, 0, "로그를 뺐다"), done(repo, 1))
+            stops(runner, repo, 3)
+            record.path.write_text(record.path.read_text().replace("## 6.", results(f"0-mvp step 0-1: 로그를 뺐다 {TestChangeNumbers.CONFIRMED}") + "## 6."))
+        if path in ("resume", "recheck"):
+            (repo / "a.txt").write_text("고장 1")
+        cli()
+        queue = repo.parent / "bin" / "contents.json"
+        failed = 0
+        for root in kill_everywhere(repo, failure=2 if path == "retry" else 1, before=lambda: queue.write_text(json.dumps(contents))):
+            out = root / "phases" / "0-mvp" / "step0-output.json"
+            # 결과를 쓰기 전에 죽은 것은 AC를 돌리는 중에 죽은 것과 같다
+            failed += (recorded := (json.loads(out.read_text()) if out.exists() else {}).get("ac", {}).get("exitCode") == 1)
+            (root / "a.txt").write_text("ok")
+            again = resume(root)
+            again._invoke_claude = lambda step, preamble: done(root, step["step"])(step)
+            run_phase(again, root)
+            attempts = output_of(root).get("attempts", [])
+            assert sum("고장 1" in a for a in attempts) == 1 or not recorded, attempts
+            assert sum("고장 0" in a for a in attempts) == (path == "retry")
+        assert failed
+
+    def test_output_is_whole_when_killed_while_writing(self, repo, record, cli):
+        """앞서 남은 AC 결과는 새 출력으로 바뀌거나 그대로 남는다."""
+        record(decision())
+        write_json(repo, "step0-output.json", {"step": 0, "ac": {"exitCode": 1}})
+        cli()
+        queue = repo.parent / "bin" / "contents.json"
+        for root in kill_everywhere(repo, name="step0-", before=lambda: queue.write_text('["ok", "ok"]')):
+            assert self.output(root)["step"] == 0
+
+    def test_index_is_whole_when_killed_while_writing(self, repo, record, cli):
+        """쓰는 중에 죽어 비면 다음 실행이 읽지 못하고, 계획을 커밋하지 않았으면 되살릴 수 없다. 첫 쓰기는 지난 이유를 옮기는 것이다."""
+        record(decision())
+        (repo / "phases" / "index.json").write_text('{"phases": [{"dir": "0-mvp", "status": "pending"}]}')
+        report(repo, 0, "pending", error_message="지난 실패")
+        cli()
+        queue = repo.parent / "bin" / "contents.json"
+        for root in kill_everywhere(repo, name="index.json", before=lambda: queue.write_text('["bad", "ok", "ok"]')):
+            assert len(read_index(root)["steps"]) == 2
+            assert json.loads((root / "phases" / "index.json").read_text())["phases"][0]["dir"] == "0-mvp"
+            assert "tmp" not in git(root, "status", "--porcelain", "-uall")
+        again = resume(root)
+        again._invoke_claude = lambda step, preamble: done(root, step["step"])(step)
+        run_phase(again, root)
+        assert "tmp" not in git(root, "log", "--all", "--name-only", "--format=")
+
+    def test_file_left_by_the_kill_is_not_read_as_an_output(self, repo, record, cli):
+        """created_at을 쓰다가 죽은 계획은 실행한 적이 없다. 남은 임시 파일이 출력으로 읽히면 다른 계획이 5-3절을 채우라며 막힌다."""
+        record(decision())
+        cli()
+        root = next(kill_everywhere(repo))
+        assert "created_at" not in read_index(root) and len(list((root / "phases" / "0-mvp").iterdir())) == 4
+        shutil.copytree(repo / "phases" / "0-mvp", root / "phases" / "1-b")
+        shutil.rmtree(root / ".git" / "harness-protected")  # 죽은 실행의 시작 사본은 따로 한 번 알린다
+        with patch.object(ex, "ROOT", root):
+            other = ex.StepExecutor("1-b")
+        other._invoke_claude = MagicMock(side_effect=KeyboardInterrupt)
+        with pytest.raises(KeyboardInterrupt):
+            run_phase(other, root)
+
     def test_attempts_accumulate_across_runs(self, runner, repo, record, cli):
         record(decision())
         cli("bad", "bad", "bad", "ok", "ok")
@@ -2109,8 +2253,10 @@ class TestAttempts:
 
     def test_not_kept_when_record_is_off(self, runner, repo, cli):
         cli("bad", "ok", "ok")
-        run_phase(runner, repo)
+        with patch.object(ex.os, "replace", side_effect=AssertionError):  # 쓰는 방식도 그대로다
+            run_phase(runner, repo)
         assert set(self.output(repo)) == {"step", "name", "exitCode", "stdout", "stderr", "ac"}
+        assert not list((repo / "phases").rglob("*record*"))
 
     @pytest.mark.parametrize("old", ['{"attempts": ["a"], "deviations": ["b"], "numbered": {}}', "[]", "null"])
     def test_old_output_is_replaced_when_record_is_off(self, runner, repo, cli, old):
@@ -2145,7 +2291,7 @@ class TestDeviation:
         run_phase(runner, repo)
         for num, prompt in calls:
             assert "summary에 이유를 적어라" not in prompt
-            assert f"꼭 바꿔야 하면 step{num}-deviation-output.json에 이유를 적어라" in prompt
+            assert f"꼭 바꿔야 하면 /phases/0-mvp/step{num}-deviation-output.json에 이유를 적어라" in prompt
 
     @pytest.mark.parametrize("fields", [{}, {"deviation": ""}, {"deviation": " \n"}, {"deviation": None}, {"deviation": "-"}, {"deviation": []},
                                         {"deviation": True}, {"deviation": 1}, {"deviation": ["파일로 바꿨다"]},
@@ -2474,7 +2620,7 @@ class TestReasonsStayPrivate:
         run_phase(runner, repo)
         for num, prompt in calls:
             rule = prompt[prompt.index("5. /phases/0-mvp/index.json"):prompt.index("6. 커밋하지 마라")]
-            assert rule.count(f"step{num}-deviation-output.json") >= 2
+            assert rule.count("-deviation-output.json") == rule.count(f" /phases/0-mvp/step{num}-deviation-output.json") == 3
             assert '{"error_message": "..."}' in rule and '{"blocked_reason": "..."}' in rule
             assert "index.json에는 이유를 적지 마라" in rule and "검증 절차" in rule
             assert '"error_message"에 구체적인 원인 기록' not in rule
@@ -2578,6 +2724,53 @@ class TestReasonsStayPrivate:
         run_phase(again, repo)
         assert self.SECRET in calls[0][1] and output_of(repo)["attempts"] == [self.SECRET]
         self.no_secret(repo)
+
+    @pytest.mark.parametrize("folder", [".", "src"])
+    def test_report_written_in_another_folder_is_not_committed(self, runner, repo, record, folder):
+        record(decision())
+
+        def act(step):
+            (repo / folder).mkdir(exist_ok=True)
+            (repo / folder / "step0-deviation-output.json").write_text(json.dumps({"error_message": self.SECRET}, ensure_ascii=False))
+            report(repo, 0, "error")
+
+        fake_agent(runner, *[act] * 3)
+        stops(runner, repo, 1)
+        self.commit_everything(repo)
+        report(repo, 0, "pending")
+        run_phase(resume_with(repo, done(repo, 0), done(repo, 1)), repo)
+        self.no_secret(repo)
+
+    @pytest.mark.parametrize("end, code", [("error", 1), ("blocked", 2), ("interrupt", None), ("record", 3)])
+    def test_exception_rule_left_by_the_agent_is_told_when_stopped(self, runner, repo, record, capsys, end, code):
+        """사용자가 모두 커밋하기 전에 알아야 한다. 종료 코드 3이면 기록 검사가 이미 알린다."""
+        record(decision())
+        rules = "!phases/**/*.json\n"
+
+        def act(step):
+            (repo / ".gitignore").write_text(rules)
+            if end == "interrupt":
+                raise KeyboardInterrupt
+            if end == "record":
+                done(repo, 0, self.SECRET)(step)
+            else:
+                tell(repo, 0, end, **{"error_message" if end == "error" else "blocked_reason": self.SECRET})
+
+        fake_agent(runner, act, *([done(repo, 1)] if end == "record" else [act] * 2))
+        if code:
+            stops(runner, repo, code)
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                run_phase(runner, repo)
+        out = capsys.readouterr().out
+        assert out.count("예외 규칙(!)") == 1 and "phases/0-mvp/step0-deviation-output.json" in out
+        assert (repo / ".gitignore").read_text() == rules
+
+    @pytest.mark.parametrize("end", ["error", "blocked"])
+    def test_nothing_is_told_when_the_outputs_are_ignored(self, runner, repo, record, capsys, end):
+        record(decision())
+        self.stop_with(runner, repo, end, "report")
+        assert "커밋될 수 있습니다" not in capsys.readouterr().out
 
     @pytest.mark.parametrize("status, code", [("error", 1), ("blocked", 2)])
     def test_reason_in_a_broken_report_is_not_lost(self, runner, repo, record, capsys, status, code):

@@ -163,6 +163,9 @@ class StepExecutor:
             if not self._unrestored:  # 되돌리기 전에 멈췄으면 사본을 남겨 다음 실행이 알린다
                 self._drop_start_copy()
             self._remind_record()
+            if self._record and getattr(sys.exc_info()[1], "code", None) != 3:  # 3이면 기록 검사가 이미 알렸다
+                for problem in self._exposed_outputs():
+                    print(f"  WARN: 커밋하기 전에 확인하세요. {problem}")
 
     # --- timestamps ---
 
@@ -175,8 +178,9 @@ class StepExecutor:
     def _read_json(p: Path) -> dict:
         return json.loads(p.read_text(encoding="utf-8"))
 
-    @staticmethod
-    def _write_json(p: Path, data: dict):
+    def _write_json(self, p: Path, data: dict):
+        if self._record:
+            return self._write_whole(p, data)
         p.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # --- git ---
@@ -335,14 +339,17 @@ class StepExecutor:
         return any(p.samefile(r) for r in roots if r.exists() for p in parents if p.exists())
 
     def _exclude_outputs(self):
-        """실행 출력을 이 저장소의 info/exclude에도 넣는다. .gitignore는 구현하는 AI가 새로 쓸 수 있고 브랜치마다 다르다."""
+        """실행 출력을 이 저장소의 info/exclude에도 넣는다. .gitignore는 구현하는 AI가 새로 쓸 수 있고 브랜치마다 다르다.
+        이유를 적는 보고 파일은 AI가 다른 곳에 만들 수도 있어 어느 폴더에 있든 뺀다."""
         prefix, path = self._git_text("rev-parse", "--show-prefix", "--git-path", "info/exclude").splitlines()
-        rule, exclude = f"{prefix}phases/**/step*-output.json", Path(self._root, path)
+        exclude = Path(self._root, path)
         text = exclude.read_text(encoding="utf-8", errors="replace") if exclude.exists() else ""
-        if rule not in text.splitlines():
+        rules = (f"{prefix}phases/**/step*-output.json", f"{prefix}phases/**/index.json.tmp", "step*-deviation-output.json")
+        missing = [rule for rule in rules if rule not in text.splitlines()]
+        if missing:
             exclude.parent.mkdir(exist_ok=True)
             with exclude.open("a", encoding="utf-8") as f:
-                f.write(("\n" if text and not text.endswith("\n") else "") + rule + "\n")
+                f.write(("\n" if text and not text.endswith("\n") else "") + "\n".join(missing) + "\n")
 
     def _exposed_outputs(self) -> list:
         """info/exclude에 넣어도 커밋될 수 있는 실행 출력. 이미 추적 중이거나 .gitignore의 예외 규칙에 걸리면 그렇다.
@@ -585,8 +592,9 @@ class StepExecutor:
 
     @classmethod
     def _blank_items(cls, value: str) -> list:
-        """여러 줄 답에서 내용 없이 이름만 적은 `  - 이름:`의 이름. 다음 글머리표 전까지와 더 들여쓴 글머리표는 그 항목의 내용이다."""
-        bullet, blank, lines = r"([ \t]*)(?:[-*+]|\d+[.)])[ \t]+", [], value.expandtabs(4).splitlines()
+        """여러 줄 답에서 내용 없이 이름만 적은 `  - 이름:`의 이름. 다음 글머리표 전까지와 더 들여쓴 글머리표는 그 항목의 내용이다.
+        출처와 그 아래 항목은 답이 아니므로 빼고 본다."""
+        bullet, blank, lines = r"([ \t]*)(?:[-*+]|\d+[.)])[ \t]+", [], SOURCE_ITEM.sub("", value.expandtabs(4)).splitlines()
         for i, line in enumerate(lines):
             item = re.match(bullet + r"([^:]+):(.*)", line)
             if not item:
@@ -597,7 +605,7 @@ class StepExecutor:
                 if m and len(m.group(1)) <= len(item.group(1)):
                     break
                 content.append(after)
-            if cls._answer_problem("\n".join(content)) and item.group(2).strip("* ") != "출처":
+            if cls._answer_problem("\n".join(content)):
                 blank.append(item.group(2).strip())
         return blank
 
@@ -738,13 +746,13 @@ class StepExecutor:
         deviation_rule, reason_place, index_rule = "", "summary", ""
         error_rule, blocked_rule = " + \"error_message\"에 구체적인 원인 기록", " + \"blocked_reason\" 기록 후 즉시 중단"
         if self._record:
-            reason_place = self._report_file(step_num).name
+            reason_place = f"/phases/{self._phase_dir_name}/{self._report_file(step_num).name}"
             error_rule = f". 구체적인 원인은 {reason_place}에 {{\"error_message\": \"...\"}} 형식으로 적는다"
             blocked_rule = f". 사유는 {reason_place}에 {{\"blocked_reason\": \"...\"}} 형식으로 적고 즉시 중단"
             index_rule = ("   - index.json에는 이유를 적지 마라. 커밋되는 파일이다. "
                           "step 파일의 \"검증 절차\"가 index.json에 적으라고 해도 위의 파일에 적는다.\n")
             deviation_rule = (
-                f"   - completed로 보고할 때는 /phases/{self._phase_dir_name}/{self._report_file(step_num).name}도 쓴다. "
+                f"   - completed로 보고할 때는 {reason_place}도 쓴다. "
                 f"형식은 {{\"deviation\": \"...\"}}이고, 이 step의 지시나 docs와 다르게 만든 점, 구현하다 발견한 것, "
                 f"그렇게 한 이유를 적는다. 여러 개면 한 줄에 하나씩, 이유까지 그 줄에 적는다. 다른 것이 없으면 \"없음\"이라고 적는다. "
                 f"비어 있으면 실행기가 완료로 확정하지 않는다.\n"
@@ -799,6 +807,9 @@ class StepExecutor:
             "stdout": result.stdout, "stderr": result.stderr,
         }
         out_path = self._phase_dir / f"step{step_num}-output.json"
+        if self._record:
+            self._write_whole(out_path, output)
+            return output
         with open(out_path, "w") as f:
             json.dump(output, f, indent=2, ensure_ascii=False)
 
@@ -837,9 +848,10 @@ class StepExecutor:
         self._write_whole((phase_dir or self._phase_dir) / f"step{step_num}-record-output.json", notes)
 
     def _write_whole(self, path: Path, data: dict):
-        """다 쓴 파일로 한 번에 바꿔 놓는다. 쓰는 중에 중단돼도 앞서 쌓은 내용이 남는다."""
-        tmp = path.with_name(path.name.replace("-output", "-tmp-output"))
-        self._write_json(tmp, data)
+        """다 쓴 파일로 한 번에 바꿔 놓는다. 쓰는 중에 중단돼도 앞서 쌓은 내용이 남는다.
+        index.json의 임시 파일은 남아도 step의 출력으로 읽히지 않게 이름을 다르게 짓는다."""
+        tmp = path.with_name("index.json.tmp" if path.name == "index.json" else path.name.replace("-output", "-tmp-output"))
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
 
     def _reason(self, step: dict, key: str, default: Optional[str] = None) -> Optional[str]:
@@ -876,18 +888,21 @@ class StepExecutor:
                 continue
             phase_dir, index = index_file.parent, self._read_json(index_file)
             for s in index.get("steps", []):
+                notes = self._read_notes(s["step"], phase_dir)
+                if "failed" in notes:
+                    notes.setdefault("attempts", []).append(notes.pop("failed"))
+                    self._save_notes(s["step"], notes, phase_dir)
                 if self._confirmed(s):
                     continue
                 self._move_reasons(s, phase_dir)
                 report = self._report(s["step"], phase_dir)
                 said = self._said(report)
                 if said:
-                    notes = self._read_notes(s["step"], phase_dir)
                     self._save_notes(s["step"], {**notes, "attempts": notes.get("attempts", []) + [said]}, phase_dir)
                     self._write_whole(self._report_file(s["step"], phase_dir), {k: v for k, v in report.items() if k == "deviation"})
                     s.update({key: self.MOVED for key in report if key != "deviation"})
             if index != self._read_json(index_file):
-                self._write_json(index_file, index)
+                self._write_whole(index_file, index)
                 self._unstage_index(phase_dir)
 
     def _crash_note(self, step_num: int) -> str:
@@ -930,6 +945,7 @@ class StepExecutor:
         if said not in (err_msg or ""):
             err_msg = "\n\n".join(filter(None, (err_msg, said)))
         notes = self._read_notes(step_num)
+        notes.pop("failed", None)  # err_msg에 들어 있다
         for key, text in (("attempts", err_msg), ("deviations", report.get("deviation"))):
             if text:
                 notes.setdefault(key, []).append(text)
@@ -1294,19 +1310,16 @@ class StepExecutor:
         with progress_indicator(f"Step {step_num}: AC 검증"):
             result = self._run_ac(self._acs[step_num])
 
+        reason = "시간 초과" if result["timedOut"] else "실행 불가" if result["exitCode"] is None else f"exit {result['exitCode']}"
+        err_msg = None if reason == "exit 0" else f"AC 실패 ({reason})\n\n{result['output'][-3000:]}"
+        if self._record and err_msg:
+            # _keep_attempt가 attempts에 쌓기 전에 강제로 종료되면 다음 실행이 _put_away_reasons에서 쌓는다
+            self._save_notes(step_num, {**self._read_notes(step_num), "failed": err_msg})
+
         output = self._read_output(step_num)
         output["ac"] = result
         self._write_json(self._phase_dir / f"step{step_num}-output.json", output)
-
-        if result["exitCode"] == 0 and not result["timedOut"]:
-            return None
-        if result["timedOut"]:
-            reason = "시간 초과"
-        elif result["exitCode"] is None:
-            reason = "실행 불가"
-        else:
-            reason = f"exit {result['exitCode']}"
-        return f"AC 실패 ({reason})\n\n{result['output'][-3000:]}"
+        return err_msg
 
     def _verify(self, step: dict) -> Optional[str]:
         """completed 보고를 검증한다. 확정해도 되면 None, 아니면 재시도용 메시지."""
