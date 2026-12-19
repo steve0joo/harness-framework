@@ -344,7 +344,7 @@ class StepExecutor:
         prefix, path = self._git_text("rev-parse", "--show-prefix", "--git-path", "info/exclude").splitlines()
         exclude = Path(self._root, path)
         text = exclude.read_text(encoding="utf-8", errors="replace") if exclude.exists() else ""
-        rules = (f"{prefix}phases/**/step*-output.json", f"{prefix}phases/**/index.json.tmp", "step*-deviation-output.json")
+        rules = (f"{prefix}phases/**/step*-output.json", f"{prefix}phases/**/index.json.harness-tmp", "step*-deviation-output.json")
         missing = [rule for rule in rules if rule not in text.splitlines()]
         if missing:
             exclude.parent.mkdir(exist_ok=True)
@@ -849,8 +849,8 @@ class StepExecutor:
 
     def _write_whole(self, path: Path, data: dict):
         """다 쓴 파일로 한 번에 바꿔 놓는다. 쓰는 중에 중단돼도 앞서 쌓은 내용이 남는다.
-        index.json의 임시 파일은 남아도 step의 출력으로 읽히지 않게 이름을 다르게 짓는다."""
-        tmp = path.with_name("index.json.tmp" if path.name == "index.json" else path.name.replace("-output", "-tmp-output"))
+        index.json의 임시 파일은 남아도 step의 출력으로 읽히지 않게 이름을 다르게 짓는다. harness는 사용자가 만든 파일을 덮어쓰지 않으려고 넣는다."""
+        tmp = path.with_name("index.json.harness-tmp" if path.name == "index.json" else path.name.replace("-output", "-harness-tmp-output"))
         tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
 

@@ -1338,7 +1338,7 @@ class TestRecordSetting:
         assert_blocked(runner, repo, capsys, "rec.md")
 
     RULE = "phases/**/step*-output.json"
-    RULES = [RULE, "phases/**/index.json.tmp", "step*-deviation-output.json"]
+    RULES = [RULE, "phases/**/index.json.harness-tmp", "step*-deviation-output.json"]
 
     @pytest.mark.parametrize("before", [None, "", "*.swp", "*.swp\n", RULE])
     def test_outputs_are_excluded_without_a_gitignore_rule(self, runner, repo, record, before):
@@ -2218,6 +2218,17 @@ class TestAttempts:
         again._invoke_claude = lambda step, preamble: done(root, step["step"])(step)
         run_phase(again, root)
         assert "tmp" not in git(root, "log", "--all", "--name-only", "--format=")
+
+    def test_user_files_with_a_temporary_name_survive(self, repo, record, cli):
+        """고치기 전의 계획을 index.json.tmp로 따로 둘 수 있다. 실행기의 임시 파일과 이름이 같으면 한 번 실행에 사라진다."""
+        record(decision())
+        (repo / "phases" / "index.json").write_text('{"phases": [{"dir": "0-mvp", "status": "pending"}]}')
+        kept = [repo / "phases" / name for name in ("index.json.tmp", "0-mvp/index.json.tmp", "0-mvp/step0-tmp-output.json")]
+        for f in kept:
+            f.write_text("내 사본")
+        cli("ok", "ok")
+        run_phase(resume(repo), repo)
+        assert [f.read_text() for f in kept if f.exists()] == ["내 사본"] * 3
 
     def test_file_left_by_the_kill_is_not_read_as_an_output(self, repo, record, cli):
         """created_at을 쓰다가 죽은 계획은 실행한 적이 없다. 남은 임시 파일이 출력으로 읽히면 다른 계획이 5-3절을 채우라며 막힌다."""
