@@ -38,11 +38,13 @@ FENCE = re.compile(r"^\s*(`{3,})\s*(\S*)")
 RECORD_FIELD = re.compile(r"^- [★◇ ]*([^:\[\n]+):(.*?)(?=^- [★◇ ]*[^:\[\n]+:|\Z)", re.M | re.S)
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 HORIZONTAL_RULE = re.compile(r"^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$", re.M)
+SOURCE_LINE = re.compile(r"^[ \t]*((?:[-*+]|\d+[.)])[ \t]+)?출처[ \t]*(:.*)?$", re.M)
 
 # 달라진 점이 없다는 말. 문장마다 통째로 맞아야 한다. 애매하면 맞지 않아 달라진 점으로 센다.
+CHANGE_WORD = r"((달라진|다른|바뀐|발견한)\s*(점|것|부분|내용|사항)|변경(\s*사항)?|차이점?)"
 NO_CHANGE = re.compile(
     r"(이유\s*:\s*)?("
-    r"(((계획|지시|docs|문서)(와|과|나|및|\s)*)*(달라진|다른|바뀐)\s*(점|것|부분|내용|사항)(은|이|도)?\s*:?\s*|해당\s*(사항\s*)?)?"
+    rf"((({CHANGE_WORD}|계획|지시|docs|문서)(와|과|나|및|의|\s)*)*{CHANGE_WORD}(은|는|이|가|도)?\s*:?\s*|해당\s*(사항\s*)?)?"
     r"(없음|없었음|없(었)?(다|습니다))"
     r"|((계획|지시|docs|문서)(와|과|나|및|\s)*)+대로\s*((만들었|구현했|작성했|진행했|했)(다|음|습니다)|(구현|작성|진행)?함|구현|만듦)"
     r")|이유\s*:\s*모름"
@@ -106,6 +108,10 @@ class StepExecutor:
                         f"<달라진 점과 이유. 없으면 달라진 점 없음> (사용자 확인, YYYY-MM-DD)'로 적습니다")
     # 기록을 켰을 때 index.json에 남은 채로 커밋하지 않는 step의 칸
     REASON_FIELDS = ("deviation", "error_message", "blocked_reason")
+    # 기록을 켰을 때 index.json의 error_message와 blocked_reason에 이유 대신 남기는 말
+    MOVED = "(이유는 커밋되지 않는 step*-record-output.json에 있음)"
+    GAVE_UP = "회 시도 후 실패] "
+    RECHECK_ROUNDS = 3
     REVIEW_TRIES = 2
     REVIEW_TIMEOUT = 600
     REVIEW_DIFF_LIMIT = 200_000
@@ -120,6 +126,7 @@ class StepExecutor:
         self._auto_push = auto_push
         self._record: Optional[Path] = None  # 기록을 켰을 때만 _check_record가 채운다
         self._start_copy: Optional[Path] = None  # 기록을 켰을 때만 만드는 보호 파일의 사본
+        self._unrestored = False  # AI를 부른 뒤 보호 파일을 아직 확인하고 되돌리지 않았다
         self._kept = []  # 되돌린 보호 파일의 안내
 
         if not self._phase_dir.is_dir():
@@ -141,6 +148,7 @@ class StepExecutor:
         self._check_tools()
         self._check_blockers()
         self._checkout_branch()
+        self._put_away_reasons()
         self._check_unrestored()
         self._check_record()
         guardrails = self._load_guardrails()
@@ -151,7 +159,10 @@ class StepExecutor:
             self._execute_all_steps(guardrails)
             self._finalize()
         finally:
-            self._drop_start_copy()
+            if not self._unrestored:  # 되돌리기 전에 멈췄으면 사본을 남겨 다음 실행이 알린다
+                self._drop_start_copy()
+            if self._record:
+                self._put_away_reasons()
             self._remind_record()
 
     # --- timestamps ---
@@ -351,7 +362,7 @@ class StepExecutor:
                 f"이미 추적 중이면 git rm --cached로 추적을 풉니다: {', '.join(exposed)}"]
 
     def _record_errors(self, text: str) -> list:
-        """1~4절의 시작 전 사실, 5-2절의 우선순위, 5-3절의 새 계획, ADR마다 5-1절의 같은 번호 칸,
+        """1~4절의 시작 전 사실, 5-2절의 우선순위, 5-3절의 새 계획, ADR마다 5-1절의 같은 번호와 제목의 칸,
         달라진 점마다 5-4절의 같은 번호 줄을 검사한다."""
         sections = dict(re.findall(r"^## (\d+)\.[^\n]*\n(.*?)(?=^#{1,2} |\Z)", text, re.M | re.S))
 
@@ -368,18 +379,23 @@ class StepExecutor:
 
         entries = re.findall(r"^### 5-1\. 방법을 고른 일:[ \t]*ADR-(\d+)(.*?)(?=^#{1,3} |\Z)", text, re.M | re.S)
         value, last = self._last_adr_before_record(text)
+        titles, settled = self._adr_titles(), self._settled_adrs()
+        unused = max([n for n, _ in titles] + [int(n) for n, _ in entries], default=0) + 1
         missing = []
         for num in self._new_adrs(text):
             bodies = [body for n, body in entries if int(n) == num]
             problems = [p for body in bodies for p in self._decision_problems(body)]
+            if bodies and num not in settled:
+                recorded = [body.partition("\n")[0] for body in bodies]
+                problems += self._title_problem([t for n, t in titles if n == num], recorded, unused)
             if not bodies and last is None:
                 missing.append(f"ADR-{num:03d}")
             elif not bodies:
                 problems = [f"기록이 없습니다. 5-1절에 '### 5-1. 방법을 고른 일: ADR-{num:03d} <제목>'으로 적습니다"]
             errors += [f"ADR-{num:03d} {p}" for p in problems]
-        if missing:
-            errors.append(f"5절 '기록을 켜기 전 마지막 ADR': '{value}'를 알아볼 수 없습니다. ADR-003처럼 번호를 적고, 없었으면 없음이라고 적습니다. "
-                          f"5-1절에 없는 ADR이 켜기 전의 것인지 알 수 없습니다: {', '.join(missing)}")
+        if last is None:
+            errors.append(f"5절 '기록을 켜기 전 마지막 ADR': '{value}'를 알아볼 수 없습니다. ADR-003처럼 번호를 적고, 없었으면 없음이라고 적습니다"
+                          + (f". 5-1절에 없는 ADR이 켜기 전의 것인지 알 수 없습니다: {', '.join(missing)}" if missing else ""))
 
         changes = [c for phase_dir in self._plan_dirs() for c in self._open_changes(text, phase_dir)]
         opened = [f"5-4절 {no} {problem}: {what}" for no, what, problem in changes]
@@ -391,11 +407,12 @@ class StepExecutor:
         return errors + opened
 
     def _last_adr_before_record(self, text: str) -> tuple:
-        """5절 `기록을 켜기 전 마지막 ADR`에 적힌 값과 그 번호. 줄이 없거나 `없음`이면 0, 알아볼 수 없으면 None이다."""
+        """5절 `기록을 켜기 전 마지막 ADR`에 적힌 값과 그 번호. 줄이 없거나 `없음`이면 0, 알아볼 수 없으면 None이다.
+        `2026.12.18` 같은 날짜를 번호로 읽으면 모든 ADR을 검사하지 않게 된다."""
         section = re.search(r"^## 5\.[^\n]*\n(.*?)(?=^#{1,2} |\Z)", text, re.M | re.S)
         line = re.search(r"^- [★◇ ]*기록을 켜기 전 마지막 ADR:(.*)$", section.group(1) if section else "", re.M)
         value = line.group(1).strip() if line else "없음"
-        number = re.match(r"(?:ADR[- ]?)?(\d+)(?![\w-])", value, re.I)
+        number = re.match(r"(?:ADR[- ]?)?(\d{1,4})(?![\w-]|\s*[./]\s*\d)", value, re.I)
         if "[확인 필요" in value or not (number or re.match(r"(해당 )?없음", value)):
             return value, None
         return value, int(number.group(1)) if number else 0
@@ -446,7 +463,9 @@ class StepExecutor:
                 what = notes.get("numbered", {}).get(no, self.NO_CONTENT)
                 settled = notes.get("settled", {}).get(no, [])
                 values = [value for label, value in results if label == no] or [""]
-                problems = (self._result_problem(v, text, what, last_adr, settled) for v in values)
+                compare = what.startswith(self.UNREVIEWED) or k in s.get("unreviewed", [])
+                problems = (self._result_problem(v, text, compare or (what == self.NO_CONTENT and self.UNREVIEWED in v), last_adr, settled)
+                            for v in values)
                 problem = next(filter(None, problems), None)
                 if problem:
                     found.append((no, what, problem))
@@ -462,10 +481,10 @@ class StepExecutor:
         m = re.fullmatch(r"\s*ADR-(\d+)\s*", cls._without_sources(value.split(cls.COMPARED)[-1]))
         return int(m.group(1)) if m and "[확인 필요" not in value else None
 
-    def _result_problem(self, value: str, text: str, what: str, last_adr: int, settled: list) -> Optional[str]:
+    def _result_problem(self, value: str, text: str, compare: bool, last_adr: int, settled: list) -> Optional[str]:
         """처리 결과로 칠 수 있으면 None. 큰 변경이면 새 ADR 번호만, 나머지면 내용과 사용자 확인 표시를 적는다.
-        last_adr은 변경보다 먼저 있던 마지막 ADR, settled는 이미 검사를 통과한 ADR이다."""
-        if what.startswith(self.UNREVIEWED) or (what == self.NO_CONTENT and self.UNREVIEWED in value):
+        compare면 검토하지 못한 번호라 직접 대조한 결과가 있어야 한다. last_adr은 변경보다 먼저 있던 마지막 ADR, settled는 이미 검사를 통과한 ADR이다."""
+        if compare:
             value = value.partition(self.COMPARED)[2]
             if self._answer_problem(value) or self.UNREVIEWED in value:
                 return f"'{self.COMPARED}' 뒤에 적은 결과가 없습니다"
@@ -515,13 +534,34 @@ class StepExecutor:
         return min(problems, key=len)
 
     def _adr_numbers(self) -> list:
-        """docs/ADR.md의 ADR 번호. 주석 안의 것과 제목을 채우지 않은 템플릿 예시는 뺀다."""
+        return sorted({num for num, _ in self._adr_titles()})
+
+    def _adr_titles(self) -> list:
+        """docs/ADR.md의 ADR (번호, 제목). 주석 안의 것과 제목을 채우지 않은 템플릿 예시는 뺀다."""
         adr_md = Path(self._root) / "docs" / "ADR.md"
         if not adr_md.exists():
             return []
         text = HTML_COMMENT.sub("", adr_md.read_text(encoding="utf-8"))
         headings = re.findall(r"^ {0,3}#+[ \t]+ADR-(\d+)[: \t]*(.*)$", text, re.M)
-        return sorted({int(n) for n, title in headings if not title.startswith(("[결정 제목]", "{결정 사항"))})
+        return [(int(n), title) for n, title in headings if not title.startswith(("[결정 제목]", "{결정 사항"))]
+
+    @staticmethod
+    def _title_problem(ours: list, recorded: list, unused: int) -> list:
+        """같은 번호의 docs/ADR.md 제목(ours)과 5-1절 제목이 다르면 그 문제. 병합하지 않은 두 계획이 같은 번호를 쓰면 다른 결정의 기록으로 통과한다.
+        공백과 끝에 붙인 날짜는 견주지 않는다. `ADR-002로 대체됨`만 남은 ADR은 원래 제목이 없으므로 견주지 않는다."""
+        date = r"\(?\s*\d{4}\s*[-./년]\s*\d{1,2}\s*[-./월]?\s*(\d{1,2}\s*[.일]?)?\s*\)?\s*$"
+        ours, recorded = [[re.sub(date, "", title).strip(" \t.:,—–-") for title in titles] for titles in (ours, recorded)]
+        same = {"".join(title.split()) for title in ours} == {"".join(title.split()) for title in recorded}
+        if same or any(re.search(r"ADR-\d+\s*(으)?로\s*대체", title) for title in ours):
+            return []
+        shown = [", ".join(f"'{title}'" for title in titles) for titles in (ours, recorded)]
+        return [f"제목이 다릅니다. docs/ADR.md: {shown[0]}, 기록 5-1절: {shown[1]}. 같은 결정이면 기록의 제목을 맞추고, "
+                f"다른 결정이면 새 결정에 새 번호(ADR-{unused:03d})를 붙입니다"]
+
+    def _settled_adrs(self) -> set:
+        """달라진 점의 처리 결과로 이미 검사를 통과한 ADR 번호."""
+        return {adr for phase_dir in self._plan_dirs() for s in self._plan_index(phase_dir)["steps"]
+                for adrs in self._read_notes(s["step"], phase_dir).get("settled", {}).values() for adr in adrs}
 
     def _decision_problems(self, body: str) -> list:
         """결정 한 건의 빠진 답. 큰 결정은 네 칸 모두에 사용자의 말이 있어야 한다.
@@ -582,15 +622,15 @@ class StepExecutor:
 
     @staticmethod
     def _without_sources(value: str) -> str:
-        """괄호 안의 출처를 뺀 내용. `(docs/ADR.md#대안(1))`처럼 겹친 괄호도 안쪽부터 지운다."""
+        """괄호 안의 출처와 `출처: …` 줄을 뺀 내용. `(docs/ADR.md#대안(1))`처럼 겹친 괄호도 안쪽부터 지운다."""
         found = 1
         while found:
             value, found = re.subn(r"\([^()]*\)", "", value)
-        return value
+        return SOURCE_LINE.sub("", value)
 
     @classmethod
     def _answer_problem(cls, value: str) -> Optional[str]:
-        """답이면 None. 괄호 안의 출처는 내용으로 세지 않는다."""
+        """답이면 None. 출처는 내용으로 세지 않는다."""
         if "[확인 필요" in value:
             return "[확인 필요]가 남아 있습니다"
         if not re.search(r"\w", cls._without_sources(value)):
@@ -638,9 +678,10 @@ class StepExecutor:
 
     @staticmethod
     def _says_no_change(what: str) -> bool:
-        """`없음`, `달라진 점 없음. 지시대로 만들었다`처럼 달라진 점이 없다는 문장뿐인가. 다른 말이 하나라도 섞이면 아니다."""
-        parts = re.split(r"[.,!()—]", re.sub(r"[\"'`*]", "", what))
-        return all(NO_CHANGE.fullmatch(part.strip()) for part in parts if re.search(r"\w", part))
+        """`없음`, `달라진 점 없음. 지시대로 만들었다`처럼 달라진 점이 없다는 문장뿐인가. 다른 말이 하나라도 섞이면 아니다.
+        무엇의 이유인지 모르는 `이유: 모름`만 있어도 아니다."""
+        parts = [part.strip() for part in re.split(r"[.,!()—]", re.sub(r"[\"'`*]", "", what)) if re.search(r"\w", part)]
+        return all(map(NO_CHANGE.fullmatch, parts)) and not all(part.startswith("이유") for part in parts)
 
     @classmethod
     def _split_changes(cls, report: str) -> list:
@@ -793,6 +834,41 @@ class StepExecutor:
         self._write_json(tmp, data)
         os.replace(tmp, path)
 
+    def _reason(self, step: dict, key: str, default: Optional[str] = None) -> Optional[str]:
+        """step의 실패·blocked 이유. 기록용 출력 파일로 옮긴 것이면 거기서 읽는다."""
+        value = step.get(key, default)
+        return value if value != self.MOVED else self._read_notes(step["step"]).get("reasons", {}).get(key, default)
+
+    def _hide_reasons(self, step: dict):
+        """실패·blocked 이유를 기록용 출력 파일로 옮기고 index.json에는 옮겼다는 말만 남긴다. 멈춘 뒤 사용자가 index.json을 커밋할 수 있다."""
+        said = {key: str(step[key]) for key in ("error_message", "blocked_reason") if step.get(key) and step[key] != self.MOVED}
+        if said:
+            notes = self._read_notes(step["step"])
+            self._save_notes(step["step"], {**notes, "reasons": {**notes.get("reasons", {}), **said}})
+            step.update(dict.fromkeys(said, self.MOVED))
+
+    def _keep_missing(self, step_num: int, reasons):
+        """attempts에 아직 없는 이유를 더한다."""
+        notes = self._read_notes(step_num)
+        attempts = notes.get("attempts", [])
+        missing = [r for r in reasons if r.split(self.GAVE_UP, 1)[-1] not in "\n".join(attempts)]
+        if missing:
+            self._save_notes(step_num, {**notes, "attempts": attempts + missing})
+
+    def _put_away_reasons(self):
+        """지난 실행이 index.json에 남긴 이유를 기록용 출력 파일로 옮기고, 시도로 남기기 전에 중단된 이유를 attempts에 더한다.
+        기록을 켰거나 켠 적이 있을 때만 한다. 기록 검사에서 멈춰도 이유가 커밋되지 않게 그보다 먼저 부른다."""
+        if self._run_git("config", "--local", "--get", "harness.record").returncode != 0 and not self._has_reasons():
+            return
+        index = self._read_json(self._index_file)
+        for s in index["steps"]:
+            if "deviation" in s:
+                self._take_deviation(s)
+            self._hide_reasons(s)
+            self._keep_missing(s["step"], self._read_notes(s["step"]).get("reasons", {}).values())
+        if index != self._read_json(self._index_file):
+            self._write_json(self._index_file, index)
+
     def _crash_note(self, step_num: int) -> str:
         """Claude가 비정상 종료했으면 종료 코드와 오류 출력. 다음 호출이 출력 파일을 덮어쓰기 전에 attempts에 남긴다."""
         output = self._read_output(step_num)
@@ -817,6 +893,11 @@ class StepExecutor:
                 numbered[self._change_no(self._phase_dir, step, len(before))] = what
         if before:
             step["changes"] = before
+            # 출력 파일이 없어져도 직접 대조해야 하는 번호를 알 수 있게 커밋되는 index.json에도 남긴다. 이유는 남기지 않는다
+            unreviewed = {k for k in range(1, len(before) + 1)
+                          if numbered.get(self._change_no(self._phase_dir, step, k), "").startswith(self.UNREVIEWED)}
+            if unreviewed:
+                step["unreviewed"] = sorted(unreviewed.union(step.get("unreviewed", [])))
             self._save_notes(step["step"], {**notes, "numbered": numbered, "changes": before})
 
     def _keep_attempt(self, step_num: int, err_msg: Optional[str] = None):
@@ -927,21 +1008,26 @@ class StepExecutor:
             diff = (f"{diff[:self.REVIEW_DIFF_LIMIT]}\n\n(여기서 잘렸다. 바뀐 파일은 모두 아래와 같다. 잘린 파일은 직접 열어 확인하라)\n"
                     f"{self._step_diff(head, '--name-status')}")
         step_md = (self._phase_dir / f"step{step['step']}.md").read_text(encoding="utf-8")
-        report = "\n".join([self._report(step["step"]), *self._read_notes(step["step"]).get("numbered", {}).values()])
         earlier = "\n".join(self._earlier_changes(step["step"])) or "없음"
+        numbered = "\n".join(self._read_notes(step["step"]).get("numbered", {}).values())
+        confirmed = f"## 앞선 실행에서 확정된 점\n\n{numbered}\n\n---\n\n" if numbered else ""
+        still_there = (
+            " 앞선 실행에서 확정된 점은 사용자가 그 뒤에 빼기로 했을 수 있다. 지금 지시나 docs가 만들지 말라고 하는데 코드에 남아 있으면 다시 적어라. "
+            "이미 커밋돼 실제 변경에 안 보일 수 있으니 파일을 열어 확인하라. 그 밖에는 다시 적지 마라." if numbered else "")
         return (
             f"당신은 {self._project} 프로젝트의 검토자입니다. 다른 AI가 아래 step을 구현했고 AC를 통과했습니다. "
             f"지시·docs와 실제 변경을 대조해, 다르게 만들고도 보고하지 않은 점을 찾으세요.\n\n"
             f"{self._load_guardrails()}\n\n---\n\n"
             f"## step 지시\n\n{step_md}\n\n---\n\n"
-            f"## 이미 보고된 점\n\n{report}\n\n---\n\n"
+            f"## 이미 보고된 점\n\n{self._report(step['step'])}\n\n---\n\n"
+            f"{confirmed}"
             f"## 실패한 앞선 시도의 보고\n\n{earlier}\n\n---\n\n"
             f"## 실제 변경\n\n{diff or '(바뀐 파일 없음)'}\n\n---\n\n"
             f"## 검토 규칙\n\n"
             f"1. 파일을 고치지 마라. 필요하면 파일을 열어 확인하라.\n"
             f"2. 지시나 docs가 정한 것과 실제 변경이 다른 점만 찾아라: 다른 방법으로 만든 것, 빠뜨린 것, 시키지 않았는데 더한 것. "
             f"테스트 파일을 더한 것, 지시가 정하지 않은 세부를 고른 것, 코드 품질 의견은 적지 마라.\n"
-            f"3. 이미 보고된 점은 다시 적지 마라. 실패한 앞선 시도의 보고에만 있고 지금 코드에 남아 있는 점은 적어라.\n"
+            f"3. 이미 보고된 점은 다시 적지 마라. 실패한 앞선 시도의 보고에만 있고 지금 코드에 남아 있는 점은 적어라.{still_there}\n"
             f"4. 이유는 보고나 코드에 근거가 있을 때만 적어라. 없으면 \"모름\"이라고 적어라. 지어내지 마라.\n"
             f"5. 답의 마지막에 JSON 배열 하나를 적어라: [{{\"what\": \"달라진 점\", \"why\": \"이유\"}}]. 없으면 []를 적어라.\n"
         )
@@ -950,9 +1036,12 @@ class StepExecutor:
         """head와 지금 파일의 차이."""
         return self._git_on_files("diff", "--cached", "--no-color", "--no-ext-diff", *options, head)
 
-    def _code_id(self) -> str:
-        """지금 코드의 해시. 커밋했는지와 상관없이 파일 내용이 같으면 같다."""
-        return hashlib.sha256(self._git_on_files("ls-files", "-s").encode("utf-8")).hexdigest()
+    def _code_files(self) -> dict:
+        """지금 코드의 파일마다 내용 해시. 커밋했는지와 상관없이 파일 내용이 같으면 같다.
+        _git_on_files가 빼는 hook, 설정, 실행기도 AC의 결과를 바꾸므로 넣는다. docs와 CLAUDE.md는 넣지 않는다."""
+        listed = [line.split("\t", 1) for line in self._git_on_files("ls-files", "-s", "-z").split("\0") if line]
+        harness = {p: h for p, h in self._protected_snapshot().items() if p.startswith((".claude/", "scripts/"))}
+        return {**{path: entry for entry, path in listed}, **harness}
 
     def _git_on_files(self, *command) -> str:
         """지금 파일을 모두 올린 상태에서 본 git의 출력. 커밋될 때처럼 새 파일도 넣되, 사용자가 올려 둔 것을 건드리지 않게 index 사본에서 한다.
@@ -1077,11 +1166,15 @@ class StepExecutor:
     def _copy_protected(self, kind: str, paths) -> Path:
         folder = self._copies_dir() / f"{kind}-{datetime.now(self.TZ):%Y%m%d-%H%M%S-%f}"
         folder.mkdir(parents=True)
-        for p in paths:
-            src, dst = Path(self._root, p), folder / p
-            if src.is_file():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+        try:
+            for p in paths:
+                src, dst = Path(self._root, p), folder / p
+                if src.is_file():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+        except OSError:
+            shutil.rmtree(folder, ignore_errors=True)  # 다 만들지 못한 사본으로 되돌리면 내용을 잃는다
+            raise
         return folder
 
     def _drop_start_copy(self):
@@ -1098,19 +1191,17 @@ class StepExecutor:
         names = ", ".join(changed)
         self._kept.append(f"보호 파일을 실행 시작 때 내용으로 되돌렸습니다: {names}. 되돌리기 직전의 내용: {self._copy_protected('changed', changed)}")
         print(f"  WARN: {self._kept[-1]}")
-        start, self._start_copy = self._start_copy, None  # 되돌리다 중단되면 지우지 않고 남겨 다음 실행이 알린다
         for p in sorted(changed, key=lambda p: p in self._protected):  # 새로 생긴 파일부터 지운다
             path = Path(self._root, p)
             if not path.is_symlink() or p not in self._protected:
                 path.unlink(missing_ok=True)
             if p in self._protected:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(start / p, path)
-        self._start_copy = start
+                shutil.copy2(self._start_copy / p, path)
         return f"보호 파일 변경: {names}\n\n실행기가 이 파일들을 실행 시작 때 상태로 되돌렸다. 다시 바꾸지 마라."
 
     def _check_unrestored(self):
-        """지난 실행이 강제로 종료돼 보호 파일을 되돌리지 못했을 수 있으면 한 번 멈추고 시작할 때의 사본이 어디 있는지 알린다.
+        """지난 실행이 강제로 종료되거나 오류로 끝나 보호 파일을 되돌리지 못했을 수 있으면 한 번 멈추고 시작할 때의 사본이 어디 있는지 알린다.
         사용자가 그 뒤에 고친 것인지는 알 수 없으므로 대신 되돌리지 않는다. 다음 실행은 지금 내용으로 시작한다.
         사라진 ADR을 기록이 틀린 것으로 알리지 않게 기록 검사보다 먼저 본다."""
         if self._run_git("config", "--local", "--get", "harness.record").returncode != 0:
@@ -1125,7 +1216,7 @@ class StepExecutor:
             else:
                 shutil.rmtree(copy)
         if found:
-            print("\n  ERROR: 지난 실행이 강제로 종료됐고, 보호 파일이 그 실행을 시작할 때와 달라 실행하지 않습니다.")
+            print("\n  ERROR: 지난 실행이 보호 파일을 되돌리지 못한 채 강제로 종료되거나 오류로 끝났고, 보호 파일이 그 실행을 시작할 때와 달라 실행하지 않습니다.")
             for line in found:
                 print(f"    - {line}")
             print("  구현하는 AI가 바꾼 것이면 위의 내용으로 되돌리고 다시 실행하세요. 직접 고친 것이면 그대로 다시 실행하면 됩니다.")
@@ -1224,13 +1315,15 @@ class StepExecutor:
         for s in reversed(index["steps"]):
             if s["status"] == "error":
                 print(f"\n  ✗ Step {s['step']} ({s['name']}) failed.")
-                print(f"  Error: {s.get('error_message', 'unknown')}")
+                print(f"  Error: {self._reason(s, 'error_message', 'unknown')}")
                 print(f"  Fix and reset status to 'pending' to retry.")
+                self._put_away_reasons()
                 sys.exit(1)
             if s["status"] == "blocked":
                 print(f"\n  ⏸ Step {s['step']} ({s['name']}) blocked.")
-                print(f"  Reason: {s.get('blocked_reason', 'unknown')}")
+                print(f"  Reason: {self._reason(s, 'blocked_reason', 'unknown')}")
                 print(f"  Resolve and reset status to 'pending' to retry.")
+                self._put_away_reasons()
                 sys.exit(2)
             if s["status"] != "pending":
                 break
@@ -1263,8 +1356,10 @@ class StepExecutor:
         for key in self.AGENT_FIELDS:
             if key in written:
                 target[key] = written[key]
-        if self._record and "deviation" in written:
-            self._take_deviation(written)  # 지시와 달리 status 옆에 적은 것도 받는다
+        if self._record:
+            if "deviation" in written:
+                self._take_deviation(written)  # 지시와 달리 status 옆에 적은 것도 받는다
+            self._hide_reasons(target)
         self._write_json(self._index_file, snapshot)
         return snapshot
 
@@ -1273,11 +1368,9 @@ class StepExecutor:
         step["completed_at"] = self._stamp()
         if self._has_reasons():
             # 이제 index.json이 커밋되므로 남은 이유를 기록용 출력 파일로 옮긴다
-            notes = self._read_notes(step["step"])
-            reasons = [str(step.pop(key)) for key in self.REASON_FIELDS if key in step]
-            moved = [r for r in reasons if r not in "\n".join(notes.get("attempts", []))]
-            if moved:
-                self._save_notes(step["step"], {**notes, "attempts": notes.get("attempts", []) + moved})
+            self._keep_missing(step["step"], [str(self._reason(step, key) or "") for key in self.REASON_FIELDS])
+            for key in self.REASON_FIELDS:
+                step.pop(key, None)
         self._write_json(self._index_file, index)
         self._keep_attempt(step["step"])
         self._commit_step(step["step"], step["name"])
@@ -1302,6 +1395,7 @@ class StepExecutor:
 
             head = self._head()
             err_msg, crash = None, ""
+            self._unrestored = True
             try:
                 with progress_indicator(tag) as pi:
                     self._invoke_claude(step, preamble)
@@ -1313,11 +1407,15 @@ class StepExecutor:
                 index = self._sync_index(snapshot, step_num)
                 self._undo_agent_commits(head)
                 restored = self._restore_protected() if self._record else None
+                self._unrestored = False
             elapsed = int(pi.elapsed)
             s = self._find_step(index, step_num)
 
+            if self._record and (err_msg or restored):
+                # AI가 적은 실패·blocked 이유도 함께 남긴다
+                said = self._reason(s, "error_message") or (self._reason(s, "blocked_reason") if s["status"] == "blocked" else None)
+                err_msg = "\n\n".join(filter(None, (err_msg, said, restored)))
             if restored:
-                err_msg = f"{err_msg}\n\n{restored}" if err_msg else restored
                 crash += f"\n\n{self._kept[-1]}"
             elif err_msg is None and not self._record:
                 err_msg = self._check_protected()
@@ -1329,15 +1427,16 @@ class StepExecutor:
                         print(f"  ✓ Step {step_num}: {step_name} [{elapsed}s]")
                         return True
                 elif s["status"] == "blocked":
-                    self._keep_attempt(step_num, f"blocked: {s.get('blocked_reason', '')}")
+                    reason = self._reason(s, "blocked_reason", "")
+                    self._keep_attempt(step_num, f"blocked: {reason}")
                     s["blocked_at"] = self._stamp()
                     self._write_json(self._index_file, index)
                     print(f"  ⏸ Step {step_num}: {step_name} blocked [{elapsed}s]")
-                    print(f"    Reason: {s.get('blocked_reason', '')}")
+                    print(f"    Reason: {reason}")
                     self._update_top_index("blocked")
                     sys.exit(2)
                 else:
-                    err_msg = str(s.get("error_message") or "Step did not update status")
+                    err_msg = str(self._reason(s, "error_message") or "Step did not update status")
 
             self._keep_attempt(step_num, err_msg + crash)
             s.pop("summary", None)
@@ -1349,7 +1448,7 @@ class StepExecutor:
                 print(f"  ↻ Step {step_num}: retry {attempt}/{self.MAX_RETRIES} — {err_msg.splitlines()[0]}")
             else:
                 s["status"] = "error"
-                s["error_message"] = f"[{self.MAX_RETRIES}회 시도 후 실패] {err_msg}"
+                s["error_message"] = f"[{self.MAX_RETRIES}{self.GAVE_UP}{err_msg}"
                 s["failed_at"] = self._stamp()
                 self._write_json(self._index_file, index)
                 print(f"  ✗ Step {step_num}: {step_name} failed after {self.MAX_RETRIES} attempts [{elapsed}s]")
@@ -1361,13 +1460,6 @@ class StepExecutor:
         return False  # unreachable
 
     def _execute_all_steps(self, guardrails: str):
-        index = self._read_json(self._index_file)
-        strays = [s for s in index["steps"] if "deviation" in s]
-        if strays and self._has_reasons():
-            for s in strays:
-                self._take_deviation(s)
-            self._write_json(self._index_file, index)
-
         while True:
             index = self._read_json(self._index_file)
             step = next(
@@ -1380,7 +1472,8 @@ class StepExecutor:
                 return
 
             # 사용자가 pending으로 되돌리며 남겨 둔 지난 실행의 실패 내용을 첫 시도에 넘긴다
-            prev_error = step.pop("error_message", None)
+            prev_error = self._reason(step, "error_message")
+            step.pop("error_message", None)
             if step["status"] == "completed":
                 # 완료 보고 뒤 확정 전에 중단된 step: 에이전트 없이 검증만 다시 한다
                 prev_error = self._verify(step)
@@ -1415,34 +1508,57 @@ class StepExecutor:
         checked = self._read_notes(last)
         # 해시가 없으면 이번에 확정한 step이 있거나 이미 완료한 계획이면 멈춘 적이 없는 것이다
         stopped = "code" in checked or not (self._acs or "completed_at" in index)
-        code = self._read_code_id()
-        if stopped and (code is None or code != checked.get("code")):
+        files = self._read_code_files()
+        if stopped and (not files or self._code_id(files) != checked.get("code")):
             print("\n  지난번에 멈춘 뒤 코드가 바뀌었거나 그대로인지 알 수 없어, 완료하기 전에 모든 step의 AC를 다시 실행합니다.")
-            failed = []
-            for s in index["steps"]:
-                num = s["step"]
-                try:
-                    if num not in self._acs:
-                        self._acs[num] = self._extract_ac((self._phase_dir / f"step{num}.md").read_text(encoding="utf-8"))
-                    err_msg = self._gate(num)
-                except (OSError, ValueError) as e:
-                    err_msg = f"AC를 읽을 수 없음: {e}"
-                if err_msg:
-                    self._keep_attempt(num, err_msg)
-                    failed.append(f"Step {num} ({s['name']}): {err_msg.splitlines()[0]}")
-            if failed:
-                print("\n  ERROR: AC를 통과하지 못해 완료로 기록하지 않습니다. 코드를 고치고 다시 실행하거나, 다시 만들 step의 status를 'pending'으로 되돌리세요.")
-                for line in failed:
-                    print(f"    - {line}")
-                print(f"  AC의 출력: phases/{self._phase_dir_name}/step*-output.json의 ac")
+            rounds = []  # 한 바퀴 도는 동안 바뀐 파일
+            while len(rounds) < self.RECHECK_ROUNDS and (not rounds or rounds[-1]):
+                if rounds:
+                    print(f"  AC를 실행하는 동안 파일이 바뀌어 다시 실행합니다: {', '.join(sorted(rounds[-1]))}")
+                self._run_all_acs(index)
+                before, files = files, self._read_code_files()
+                rounds.append({p for p in before.keys() | files.keys() if before.get(p) != files.get(p)})
+            # 돌 때마다 바뀐 파일은 AC가 다시 쓰는 생성물이다. 막으면 풀 방법이 없으므로 넘어간다
+            unchecked = sorted(rounds[-1] - set.intersection(*rounds))
+            if unchecked:
+                print(f"\n  ERROR: AC를 실행하는 동안 파일이 계속 바뀌어 완료로 기록하지 않습니다: {', '.join(unchecked)}")
+                print("  고치는 중이면 다 고친 뒤 다시 실행하세요. AC가 돌 때마다 새로 만드는 파일이면 .gitignore에 넣고 다시 실행하세요.")
                 sys.exit(1)
-        self._save_notes(last, {**self._read_notes(last), "code": self._read_code_id()})
+            if rounds[-1]:
+                print(f"  AC가 돌 때마다 다시 쓰는 파일로 보고 넘어갑니다: {', '.join(sorted(rounds[-1]))}")
+        self._save_notes(last, {**self._read_notes(last), "code": self._code_id(files)})
 
-    def _read_code_id(self) -> Optional[str]:
+    def _run_all_acs(self, index: dict):
+        """모든 step의 AC를 실행한다. 하나라도 실패하면 모두 보여 주고 종료 코드 1로 멈춘다."""
+        failed = []
+        for s in index["steps"]:
+            num = s["step"]
+            try:
+                if num not in self._acs:
+                    self._acs[num] = self._extract_ac((self._phase_dir / f"step{num}.md").read_text(encoding="utf-8"))
+                err_msg = self._gate(num)
+            except (OSError, ValueError) as e:
+                err_msg = f"AC를 읽을 수 없음: {e}"
+            if err_msg:
+                self._keep_attempt(num, err_msg)
+                failed.append(f"Step {num} ({s['name']}): {err_msg.splitlines()[0]}")
+        if failed:
+            print("\n  ERROR: AC를 통과하지 못해 완료로 기록하지 않습니다. 코드를 고치고 다시 실행하거나, 다시 만들 step의 status를 'pending'으로 되돌리세요.")
+            for line in failed:
+                print(f"    - {line}")
+            print(f"  AC의 출력: phases/{self._phase_dir_name}/step*-output.json의 ac")
+            sys.exit(1)
+
+    def _read_code_files(self) -> dict:
+        """지금 코드의 파일. 읽을 수 없으면 비어 있다."""
         try:
-            return self._code_id()
+            return self._code_files()
         except (OSError, ValueError):
-            return None
+            return {}
+
+    @staticmethod
+    def _code_id(files: dict) -> Optional[str]:
+        return hashlib.sha256(json.dumps(sorted(files.items())).encode("utf-8")).hexdigest() if files else None
 
     def _finalize(self):
         index = self._read_json(self._index_file)
