@@ -126,7 +126,7 @@ class StepExecutor:
         self._top_index_file = self._phases_dir / "index.json"
         self._auto_push = auto_push
         self._record: Optional[Path] = None  # 기록을 켰을 때만 _check_record가 채운다
-        self._start_copy: Optional[Path] = None  # 기록을 켰을 때만 만드는 보호 파일의 사본
+        self._start_copy: Optional[Path] = None  # 실행 시작 때 만드는 보호 파일의 사본
         self._unrestored = False  # AI를 부른 뒤 보호 파일을 아직 확인하고 되돌리지 않았다
         self._kept = []  # 되돌린 보호 파일의 안내
 
@@ -992,9 +992,9 @@ class StepExecutor:
                 problem = " ".join(str(e).split())[:300]
             if seen and self._changed_since(head, seen):
                 problem = "검토하는 동안 파일이 바뀌었다"
-                protected = self._check_protected()
+                protected = self._changed_protected(self._protected)
                 if protected:
-                    print(f"  WARN: {protected.splitlines()[0]}. 검토하는 동안 사용자가 고친 것으로 보고 그대로 둡니다.")
+                    print(f"  WARN: 보호 파일 변경: {', '.join(protected)}. 검토하는 동안 사용자가 고친 것으로 보고 그대로 둡니다.")
                     self._freeze_protected()
                 err_msg = self._gate(num)
                 if err_msg:
@@ -1181,28 +1181,14 @@ class StepExecutor:
 
     def _freeze_protected(self):
         """실행 시작 때의 보호 파일 상태를 기준으로 기록한다. HEAD가 아니라 이 시점이 기준이다.
-        기록을 켰으면 되돌릴 수 있게 사본도 만든다."""
+        커밋하지 않은 ADR과 사용자의 편집은 git checkout으로 되돌리면 사라지므로 되돌릴 사본도 만든다."""
         self._protected = self._protected_snapshot()
-        if self._record:
-            self._drop_start_copy()
-            self._start_copy = self._copy_protected("start", self._protected)
+        self._drop_start_copy()
+        self._start_copy = self._copy_protected("start", self._protected)
 
     def _changed_protected(self, start: dict) -> list:
         now = self._protected_snapshot()
         return sorted(p for p in start.keys() | now.keys() if start.get(p) != now.get(p))
-
-    def _check_protected(self) -> Optional[str]:
-        """보호 파일이 기준과 달라졌으면 재시도용 메시지, 같으면 None."""
-        changed = self._changed_protected(self._protected)
-        if not changed:
-            return None
-        return (
-            f"보호 파일 변경: {', '.join(changed)}\n\n"
-            f"이 파일들을 실행 시작 때 상태로 되돌려라. 추적 중인 파일은 `git checkout -- <파일>`로 되돌리고, "
-            f"새로 만든 파일은 지운다."
-        )
-
-    # 아래는 기록을 켰을 때만 쓴다. 커밋하지 않은 ADR과 사용자의 편집은 git checkout으로 되돌리면 사라지므로 실행기가 사본으로 되돌린다.
 
     def _copies_dir(self) -> Path:
         """사본을 두는 곳. 커밋되지 않고 git clean에도 지워지지 않게 .git 안에 둔다."""
@@ -1249,8 +1235,6 @@ class StepExecutor:
         """지난 실행이 강제로 종료되거나 오류로 끝나 보호 파일을 되돌리지 못했을 수 있으면 한 번 멈추고 시작할 때의 사본이 어디 있는지 알린다.
         사용자가 그 뒤에 고친 것인지는 알 수 없으므로 대신 되돌리지 않는다. 다음 실행은 지금 내용으로 시작한다.
         사라진 ADR을 기록이 틀린 것으로 알리지 않게 기록 검사보다 먼저 본다."""
-        if self._run_git("config", "--local", "--get", "harness.record").returncode != 0:
-            return
         found = []
         for copy in sorted(self._copies_dir().glob("start-*")):
             start = {f.relative_to(copy).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest() for f in copy.rglob("*") if f.is_file()}
@@ -1441,19 +1425,17 @@ class StepExecutor:
             finally:
                 self._undo_agent_commits(head)  # 커밋에 든 index.json을 staging에서 내릴 수 있게 먼저 되돌린다
                 index = self._sync_index(snapshot, step_num)
-                restored = self._restore_protected() if self._record else None
+                restored = self._restore_protected()
                 self._unrestored = False
             elapsed = int(pi.elapsed)
             s = self._find_step(index, step_num)
 
             # 기록을 켰으면 AI가 적은 실패·blocked 이유는 index.json이 아니라 보고 파일에 있다
             said = self._said(self._report(step_num)) if self._record else ""
-            if self._record and (err_msg or restored):
+            if err_msg or restored:
                 err_msg = "\n\n".join(filter(None, (err_msg, said, restored)))
             if restored:
                 crash += f"\n\n{self._kept[-1]}"
-            elif err_msg is None and not self._record:
-                err_msg = self._check_protected()
             if err_msg is None:
                 if s["status"] == "completed":
                     err_msg = self._verify(s)
