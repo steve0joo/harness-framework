@@ -951,12 +951,7 @@ class TestEnforcement:
             (repo / "CLAUDE.md").write_text("# 바뀐 규칙")
             work(repo, "a.txt", "ok")(step)
 
-        def restore(step):
-            hook.unlink()
-            (repo / "CLAUDE.md").write_text("# Rules")
-            work(repo, "a.txt", "ok")(step)
-
-        calls = fake_agent(runner, tamper, restore)
+        calls = fake_agent(runner, tamper, work(repo, "a.txt", "ok"))
         self.run_step0(runner, repo)
         assert "보호 파일 변경: .claude/hooks/tdd_guard.py, CLAUDE.md" in calls[1][1]
         assert read_index(repo)["steps"][0]["completed_at"]
@@ -3935,7 +3930,7 @@ class TestFinishGate:
 
 
 class TestProtectedFilesAreRestored:
-    """기록을 켜면 바뀐 보호 파일을 실행기가 실행 시작 때 내용으로 되돌린다. git checkout은 커밋하지 않은 ADR을 지운다."""
+    """바뀐 보호 파일을 실행기가 실행 시작 때 내용으로 되돌린다. git checkout은 커밋하지 않은 ADR을 지운다."""
 
     NEW = "\n## ADR-002: 아직 커밋하지 않은 결정\n"
 
@@ -4098,15 +4093,15 @@ class TestProtectedFilesAreRestored:
         out = capsys.readouterr().out
         assert str(self.kept(repo, "interrupted")[0]) in out and "기록 검사" not in out
 
-    def test_killed_run_then_turned_off_runs_as_before(self, runner, repo, uncommitted, capsys):
+    def test_killed_run_then_turned_off_is_still_told(self, runner, repo, uncommitted, capsys):
         fake_agent(runner, lambda step: self.spoil(repo))
         runner._undo_agent_commits = MagicMock(side_effect=SystemExit(9))
         runner._drop_start_copy = lambda: None
         stops(runner, repo, 9)
         git(repo, "config", "--unset", "harness.record")
         capsys.readouterr()
-        run_phase(resume_with(repo, work(repo, "a.txt", "ok"), work(repo, "b.txt", "ok")), repo)
-        assert "harness-protected" not in capsys.readouterr().out and len(self.kept(repo, "start")) == 1
+        stops(resume(repo), repo, 1)
+        assert str(self.kept(repo, "interrupted")[0]) in capsys.readouterr().out
 
     def test_killed_run_without_changes_is_silent(self, runner, repo, uncommitted, capsys):
         fake_agent(runner, MagicMock(side_effect=SystemExit(9)))
@@ -4133,19 +4128,69 @@ class TestProtectedFilesAreRestored:
         run_phase(runner, repo)
         assert self.docs(repo) == {**uncommitted, "GUIDE.md": "검토 중에 고침"}
 
-    def test_off_leaves_it_to_the_agent_as_before(self, runner, repo):
-        (repo / "CLAUDE.md").write_text("# 커밋하지 않은 규칙")
+    @pytest.fixture
+    def off(self, repo):
+        """기록을 켠 적이 없고, 커밋한 ADR에 커밋하지 않은 ADR을 더한 상태로 시작한다. 시작할 때의 내용을 돌려준다."""
+        adr, guide = repo / "docs" / "ADR.md", repo / "docs" / "GUIDE.md"
+        adr.parent.mkdir()
+        adr.write_text(adr_doc("ADR-001: 저장소"))
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "docs")
+        adr.write_text(adr.read_text() + self.NEW)
+        guide.write_text("커밋하지 않은 안내")
+        return {f.name: f.read_text() for f in (adr, guide)}
+
+    def test_off_keeps_uncommitted_docs_from_an_obedient_agent(self, runner, repo, off, capsys):
+        """프롬프트가 git checkout을 시키면 그대로 따르는 AI가 커밋하지 않은 ADR을 지운다."""
+        seen = []
 
         def tamper(step):
-            (repo / "CLAUDE.md").write_text("# 바뀐 규칙")
+            self.spoil(repo)
             work(repo, "a.txt", "ok")(step)
 
-        def restore(step):
-            assert (repo / "CLAUDE.md").read_text() == "# 바뀐 규칙"
-            (repo / "CLAUDE.md").write_text("# 커밋하지 않은 규칙")
+        def obey(step):
+            if "git checkout" in calls[-1][1]:
+                git(repo, "checkout", "--", "docs/ADR.md")
+            seen.append(self.docs(repo))
             work(repo, "a.txt", "ok")(step)
 
-        calls = fake_agent(runner, tamper, restore, work(repo, "b.txt", "ok"))
+        calls = fake_agent(runner, tamper, obey, work(repo, "b.txt", "ok"))
         run_phase(runner, repo)
-        assert "추적 중인 파일은 `git checkout -- <파일>`로 되돌리고" in calls[1][1]
-        assert not (repo / ".git" / "harness-protected").exists()
+        assert seen == [off] and self.docs(repo) == off
+        [kept] = self.kept(repo)
+        assert {f.name: f.read_text() for f in (kept / "docs").iterdir()} == {"ADR.md": "바뀐 내용", "EXTRA.md": "새 문서"}
+        assert str(kept) in capsys.readouterr().out and self.kept(repo, "start") == []
+        assert self.NEW.strip() in git(repo, "show", "HEAD:docs/ADR.md")
+
+    @pytest.mark.parametrize("end", ["status", "blocked", "timeout", "interrupt"])
+    def test_off_restores_however_the_attempt_ends(self, runner, repo, off, end):
+        def act(step):
+            self.spoil(repo)
+            if end == "timeout":
+                raise subprocess.TimeoutExpired("claude", 1800)
+            if end == "interrupt":
+                raise KeyboardInterrupt
+            report(repo, 0, "blocked" if end == "blocked" else "error")
+
+        runner.MAX_RETRIES = 1
+        fake_agent(runner, act)
+        with pytest.raises(KeyboardInterrupt if end == "interrupt" else SystemExit):
+            run_phase(runner, repo)
+        assert self.docs(repo) == off and len(self.kept(repo)) == 1
+
+    def test_off_killed_run_is_told_once(self, runner, repo, off, capsys):
+        fake_agent(runner, lambda step: self.spoil(repo))
+        runner._undo_agent_commits = MagicMock(side_effect=SystemExit(9))
+        runner._drop_start_copy = lambda: None
+        stops(runner, repo, 9)
+        capsys.readouterr()
+        stops(resume(repo), repo, 1)
+        [kept] = self.kept(repo, "interrupted")
+        assert str(kept) in capsys.readouterr().out
+        assert {f.name: f.read_text() for f in (kept / "docs").iterdir()} == off
+        run_phase(resume_with(repo, work(repo, "a.txt", "ok"), work(repo, "b.txt", "ok")), repo)
+
+    def test_off_run_without_changes_leaves_nothing(self, runner, repo, off):
+        fake_agent(runner, work(repo, "a.txt", "ok"), work(repo, "b.txt", "ok"))
+        run_phase(runner, repo)
+        assert self.docs(repo) == off and list((repo / ".git" / "harness-protected").iterdir()) == []
